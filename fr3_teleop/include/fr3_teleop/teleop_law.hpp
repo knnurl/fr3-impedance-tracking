@@ -267,10 +267,26 @@ struct Input
 struct Command
 {
     enum class Act { kNone, kPublish, kHold };
+    // What the operator's hand should feel: the bridge plays each one on the
+    // controller, because the operator watches the arm, not the panel.
+    // Faults and clamps are reported when they begin (and a clamp when it
+    // ends), never once per tick.
+    enum class Event {
+        kNone,
+        kEngaged,
+        kReleased,
+        kDragAccepted,
+        kCalibrated,
+        kDragRejected,
+        kFault,
+        kClampOn,
+        kClampOff
+    };
     Act act{Act::kNone};
     tf2::Transform eq;
     std::string reason;
     bool fault{false};
+    Event event{Event::kNone};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -302,8 +318,31 @@ public:
 
     Command tick(const Input &in, const tf2::Transform &measured_ee, const Veto &veto = nullptr)
     {
+        return finish(step(in, measured_ee, veto));
+    }
+
+    // The node could not read the arm (stale robot state), so it cannot
+    // publish a hold: drop the clutch and publish nothing. The controller
+    // finishes slewing to the last target, at most max_lead_m away, and that
+    // target stays the anchor for the next engage.
+    Command interrupt(const std::string &why)
+    {
+        has_prev_ = false;
+        drop_clutch();
+        return finish(none(why, true));
+    }
+
+    Mode mode() const { return mode_; }
+    double yaw_rad() const { return yaw_; }
+    const tf2::Transform &last_published() const { return last_; }
+
+private:
+    Command step(const Input &in, const tf2::Transform &measured_ee, const Veto &veto)
+    {
         if (!finite_pose(measured_ee)) {
-            return interrupt("the measured pose is not finite");
+            has_prev_ = false;
+            drop_clutch();
+            return none("the measured pose is not finite", true);  // never a hold at NaN
         }
         const bool new_frame = !has_seq_ || in.seq != last_seq_;
         if (!std::isnan(in.age_s)) {
@@ -351,6 +390,7 @@ public:
             release_required_ = false;
         }
         const bool armed = press && !release_required_;
+        Command::Event event = Command::Event::kNone;
 
         switch (mode_) {
             case Mode::kCalibrateX:
@@ -361,17 +401,19 @@ public:
                     return none({}, false);
                 }
                 engage(in);
+                event = Command::Event::kEngaged;
                 break;
             case Mode::kEngaged:
                 if (!squeezed) {
                     mode_ = Mode::kReady;
-                    return hold(measured_ee, "clutch released", false);
+                    return hold(measured_ee, "clutch released", false, Command::Event::kReleased);
                 }
                 if (press) {
                     // Released and pressed again inside a gap: re-anchor
                     // where the target is, so the hidden reposition of the
                     // hand does not drive the arm back.
                     engage(in);
+                    event = Command::Event::kEngaged;
                 }
                 break;
         }
@@ -395,25 +437,28 @@ public:
         }
         vetoed_ = false;
         last_ = eq;
-        return {Command::Act::kPublish, eq, cut, false};
+        return {Command::Act::kPublish, eq, cut, false, event};
     }
 
-    // The node could not read the arm (stale robot state), so it cannot
-    // publish a hold: drop the clutch and publish nothing. The controller
-    // finishes slewing to the last target, at most max_lead_m away, and that
-    // target stays the anchor for the next engage.
-    Command interrupt(const std::string &why)
+    // Events on edges: a fault when one begins, a clamp when it begins and ends.
+    Command finish(Command c)
     {
-        has_prev_ = false;
-        drop_clutch();
-        return none(why, true);
+        if (c.fault) {
+            if (!in_fault_ && c.event == Command::Event::kNone) {
+                c.event = Command::Event::kFault;
+            }
+            in_fault_ = true;
+        } else {
+            in_fault_ = false;
+        }
+        const bool clamped = c.act == Command::Act::kPublish && !c.reason.empty();
+        if (clamped != clamped_ && c.event == Command::Event::kNone) {
+            c.event = clamped ? Command::Event::kClampOn : Command::Event::kClampOff;
+        }
+        clamped_ = clamped;
+        return c;
     }
 
-    Mode mode() const { return mode_; }
-    double yaw_rad() const { return yaw_; }
-    const tf2::Transform &last_published() const { return last_; }
-
-private:
     // Empty if this frame may drive the arm, otherwise why not. Judged
     // per new frame: a repeated frame (the node ticks faster than the
     // headset sends) carries no new motion, and only its age grows.
@@ -467,15 +512,16 @@ private:
         vetoed_ = false;
     }
 
-    Command none(const std::string &why, bool fault)
+    Command none(const std::string &why, bool fault, Command::Event event = Command::Event::kNone)
     {
-        return {Command::Act::kNone, last_, why, fault};
+        return {Command::Act::kNone, last_, why, fault, event};
     }
 
-    Command hold(const tf2::Transform &measured_ee, const std::string &why, bool fault)
+    Command hold(const tf2::Transform &measured_ee, const std::string &why, bool fault,
+                 Command::Event event = Command::Event::kNone)
     {
         last_ = measured_ee;
-        return {Command::Act::kHold, measured_ee, why, fault};
+        return {Command::Act::kHold, measured_ee, why, fault, event};
     }
 
     // Out of ENGAGED, and a press counts only once a release is seen.
@@ -516,21 +562,21 @@ private:
         if (mode_ == Mode::kCalibrateX) {
             const Calibration c = calibrate_yaw(drag_start_, in.grip_xr, cfg_);
             if (!c.ok) {
-                return none("+X drag rejected: " + c.reason, true);
+                return none("+X drag rejected: " + c.reason, true, Command::Event::kDragRejected);
             }
             yaw_ = c.yaw_rad;
             mode_ = Mode::kCalibrateY;
-            return none({}, false);
+            return none({}, false, Command::Event::kDragAccepted);
         }
         const std::string why = check_left_up_drag(yaw_, drag_start_, in.grip_xr, cfg_);
         if (!why.empty()) {
             restart_calibration();
             release_required_ = false;  // the grip is released now; the next press starts a drag
-            return none("left-and-up drag rejected: " + why, true);
+            return none("left-and-up drag rejected: " + why, true, Command::Event::kDragRejected);
         }
         rot_ = base_from_xr(yaw_);
         mode_ = Mode::kReady;
-        return none({}, false);
+        return none({}, false, Command::Event::kCalibrated);
     }
 
     Config cfg_;
@@ -541,12 +587,16 @@ private:
     bool has_seq_{false};
     uint32_t last_seq_{0};
     // The clutch: the grip's hysteresis state, the page's press count, and
-    // whether a release must be seen before a press counts (set by START and
-    // every fault).
+    // whether a release must be seen before a press counts (set by every
+    // fault). A session starts released, because the node's START refuses a
+    // held grip: a press that lands before the first tick (during START's
+    // settle) then starts the first calibration drag instead of vanishing,
+    // and a session always begins in calibration, where a press moves
+    // nothing.
     bool squeezed_{false};
     bool has_presses_{false};
     uint32_t last_presses_{0};
-    bool release_required_{true};
+    bool release_required_{false};
     // The jump guard and the lateness meter.
     bool has_prev_{false};
     tf2::Vector3 prev_grip_;
@@ -555,6 +605,8 @@ private:
     double late_s_{0.0};
     bool dragging_{false};
     bool vetoed_{false};
+    bool in_fault_{false};  // for edge-only fault and clamp events
+    bool clamped_{false};
     tf2::Vector3 drag_start_;
     double yaw_{NAN};
     tf2::Matrix3x3 rot_;

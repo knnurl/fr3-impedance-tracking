@@ -75,7 +75,7 @@ import yaml  # noqa: E402
 from controller_manager_msgs.msg import ControllerState  # noqa: E402
 from controller_manager_msgs.srv import ListControllers  # noqa: E402
 from diagnostic_msgs.msg import DiagnosticStatus  # noqa: E402
-from fr3_teleop.msg import XrInput  # noqa: E402
+from fr3_teleop.msg import TeleopFeedback, XrInput  # noqa: E402
 from franka_msgs.msg import FrankaRobotState  # noqa: E402
 from geometry_msgs.msg import PoseStamped  # noqa: E402
 from lifecycle_msgs.msg import State, TransitionEvent  # noqa: E402
@@ -280,6 +280,9 @@ class Operator(Node):
         super().__init__('smoke_operator')
         self.status = {}
         self.level = None
+        self.events = []                         # TeleopFeedback codes, in order
+        self.create_subscription(TeleopFeedback, '/teleop_node/feedback',
+                                 lambda m: self.events.append(m.event), 10)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(DiagnosticStatus, '/teleop_node/status', self._status, latched)
@@ -501,11 +504,15 @@ def main():
 
         # A bridge or page that re-sends its last frame: same seq, fresh
         # stamps. Only new frames keep the heartbeat alive.
+        faults0 = op.events.count(TeleopFeedback.FAULT)
         hs.resend = True
         resent = wait_for(lambda: 'stale' in op.state()[1], 1.0)
         ok, drift = still()
         check('a resent frame does not keep the heartbeat alive',
               resent and mode() == 'ready' and ok, f'{op.state()}, drift {drift * 1000:.1f} mm')
+        faults = op.events.count(TeleopFeedback.FAULT) - faults0
+        check('a continuing stall is one fault event, not one per tick', faults == 1,
+              f'{faults} FAULT events')
         hs.resend = False
         grip(False)
         grip(True)
@@ -647,6 +654,11 @@ def main():
               abs(ctl.slew() - OPERATOR_SLEW) < 1e-9 and abs(ctl.zeta() - OPERATOR_ZETA) < 1e-9,
               f'slew {ctl.slew()}, zeta {ctl.zeta()}')
         check('status idle', wait_for(lambda: mode() == 'idle', 2), str(op.state()))
+        wanted = {TeleopFeedback.STARTED, TeleopFeedback.DRAG_ACCEPTED, TeleopFeedback.CALIBRATED,
+                  TeleopFeedback.ENGAGED, TeleopFeedback.RELEASED, TeleopFeedback.FAULT,
+                  TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF, TeleopFeedback.STOPPED}
+        check('feedback reports every kind of event the run produced',
+              wanted <= set(op.events), f'missing {sorted(wanted - set(op.events))}')
         check('node alive throughout', node.poll() is None, f'exit code {node.poll()}')
     finally:
         if node.poll() is None:

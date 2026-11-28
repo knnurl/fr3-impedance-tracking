@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "fr3_teleop/teleop_law.hpp"
 
@@ -806,4 +807,128 @@ TEST(Session, VetoHoldsOnceStaysEngagedAndLetsGo)
     // Backing the hand out publishes again, without a re-grab.
     const Command out = walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}), kArm, nullptr, veto);
     EXPECT_EQ(out.act, Command::Act::kPublish);
+}
+
+// --- Feedback events ----------------------------------------------------------
+
+namespace {
+
+using Event = Command::Event;
+
+// Ticks and walks that keep every event that is not kNone.
+struct Events
+{
+    std::vector<Event> seen;
+
+    Command tick(Session &s, Feed &f, const tf2::Transform &arm = kArm)
+    {
+        const Command c = s.tick(f.frame(), arm);
+        if (c.event != Event::kNone) {
+            seen.push_back(c.event);
+        }
+        return c;
+    }
+
+    void walk(Session &s, Feed &f, const tf2::Vector3 &to, const tf2::Transform &arm = kArm)
+    {
+        const tf2::Vector3 from = f.hand;
+        const int n = std::max(1, static_cast<int>(std::ceil((to - from).length() / 0.02)));
+        for (int i = 1; i <= n; ++i) {
+            f.hand = from + (to - from) * (static_cast<double>(i) / n);
+            tick(s, f, arm);
+        }
+    }
+};
+
+}  // namespace
+
+TEST(Events, CalibrationAndClutchReportEachStepOnce)
+{
+    Feed f;
+    Session s = start(f);
+    Events e;
+    e.tick(s, f);
+    f.grip(true);
+    e.tick(s, f);
+    e.walk(s, f, kHand + xr_from_base(0, {0.2, 0, 0}));
+    f.grip(false);
+    e.tick(s, f);
+    e.walk(s, f, kHand);
+    f.grip(true);
+    e.tick(s, f);
+    e.walk(s, f, kHand + xr_from_base(0, {0, 0.2, 0.15}));
+    f.grip(false);
+    e.tick(s, f);
+    e.walk(s, f, kHand);
+    f.grip(true);
+    e.tick(s, f);
+    e.walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}));
+    f.grip(false);
+    e.tick(s, f);
+    EXPECT_EQ(e.seen, (std::vector<Event>{Event::kDragAccepted, Event::kCalibrated, Event::kEngaged,
+                                          Event::kReleased}));
+}
+
+TEST(Events, RejectedDragIsReported)
+{
+    Feed f;
+    Session s = start(f);
+    Events e;
+    e.tick(s, f);
+    f.grip(true);
+    e.tick(s, f);
+    e.walk(s, f, kHand + xr_from_base(0, {0.1, 0, 0}));  // too short
+    f.grip(false);
+    e.tick(s, f);
+    EXPECT_EQ(e.seen, std::vector<Event>{Event::kDragRejected});
+}
+
+TEST(Events, AStallIsOneFaultNotOnePerTick)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    Events e;
+    for (double age : {0.3, 0.4, 0.5, 0.6}) {
+        const Command c = s.tick(f.stall(age), kArm);
+        if (c.event != Event::kNone) {
+            e.seen.push_back(c.event);
+        }
+    }
+    e.tick(s, f);  // frames are back, the grip still held: nothing to report
+    f.grip(false);
+    e.tick(s, f);
+    f.grip(true);
+    e.tick(s, f);
+    EXPECT_EQ(e.seen, (std::vector<Event>{Event::kFault, Event::kEngaged}));
+}
+
+TEST(Events, AClampIsReportedWhenItBeginsAndEnds)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    Events e;
+    e.walk(s, f, kHand + xr_from_base(0, {0.4, 0, 0}));  // 200 mm of target: cut at 60 mm
+    const tf2::Transform caught(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.19, 0, 0));
+    e.tick(s, f, caught);  // the arm caught up: nothing cut any more
+    e.tick(s, f, caught);
+    EXPECT_EQ(e.seen, (std::vector<Event>{Event::kClampOn, Event::kClampOff}));
+}
+
+TEST(Session, APressBeforeTheFirstTickStartsTheFirstDrag)
+{
+    // START checks the grip before its 1 s settle; an operator who squeezes
+    // during the settle, or right after START returns, gets a first frame
+    // that is already held. That press must start the drag, not vanish.
+    Feed f;
+    Session s = start(f);
+    Events e;
+    f.grip(true);
+    e.tick(s, f);
+    e.walk(s, f, kHand + xr_from_base(0, {0.2, 0, 0}));
+    f.grip(false);
+    e.tick(s, f);
+    EXPECT_EQ(s.mode(), Session::Mode::kCalibrateY);
+    EXPECT_EQ(e.seen, std::vector<Event>{Event::kDragAccepted});
 }

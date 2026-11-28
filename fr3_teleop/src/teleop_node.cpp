@@ -60,6 +60,7 @@
 #include <tf2/LinearMath/Transform.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
+#include "fr3_teleop/msg/teleop_feedback.hpp"
 #include "fr3_teleop/msg/xr_input.hpp"
 #include "fr3_teleop/teleop_law.hpp"
 #include "fr3_tracking/tracking_law.hpp"
@@ -67,6 +68,7 @@
 using namespace std::chrono_literals;
 using controller_manager_msgs::srv::ListControllers;
 using diagnostic_msgs::msg::DiagnosticStatus;
+using fr3_teleop::msg::TeleopFeedback;
 using fr3_teleop::msg::XrInput;
 using std_srvs::srv::Trigger;
 using teleop_law::Command;
@@ -106,6 +108,32 @@ struct Params
     double calib_rise_min_rad{0.35};
     double calib_rise_max_rad{1.22};
 };
+
+// The feedback message's code for a law event; 0 for none.
+uint8_t feedback_code(Command::Event event)
+{
+    switch (event) {
+        case Command::Event::kEngaged:
+            return TeleopFeedback::ENGAGED;
+        case Command::Event::kReleased:
+            return TeleopFeedback::RELEASED;
+        case Command::Event::kDragAccepted:
+            return TeleopFeedback::DRAG_ACCEPTED;
+        case Command::Event::kCalibrated:
+            return TeleopFeedback::CALIBRATED;
+        case Command::Event::kDragRejected:
+            return TeleopFeedback::DRAG_REJECTED;
+        case Command::Event::kFault:
+            return TeleopFeedback::FAULT;
+        case Command::Event::kClampOn:
+            return TeleopFeedback::CLAMP_ON;
+        case Command::Event::kClampOff:
+            return TeleopFeedback::CLAMP_OFF;
+        case Command::Event::kNone:
+            break;
+    }
+    return 0;
+}
 
 const char *mode_name(Session::Mode mode)
 {
@@ -199,6 +227,8 @@ public:
                                                                     rclcpp::QoS(1));
         status_pub_ = create_publisher<DiagnosticStatus>(
             "~/status", rclcpp::QoS(1).reliable().transient_local());
+        // Events for the operator's hand; the bridge forwards them to the page.
+        feedback_pub_ = create_publisher<TeleopFeedback>("~/feedback", rclcpp::QoS(10).reliable());
         param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
             this, params_.impedance_controller, rmw_qos_profile_parameters, param_group_);
         list_client_ = create_client<ListControllers>(
@@ -682,6 +712,7 @@ private:
         fault_.clear();
         active_ = true;  // last: everything the tick reads is in place
         set_state(mode_name(last_mode_), "drag along the robot's +X", DiagnosticStatus::OK);
+        send_feedback(TeleopFeedback::STARTED, "calibrate: drag along the robot's +X");
         RCLCPP_INFO(get_logger(),
                     "TELEOP: slew %.3f m/s, scale %.2f, box x [%.2f, %.2f] y [%.2f, %.2f] z "
                     "[%.2f, %.2f] m. Calibrate: drag along the robot's +X, then +Y.",
@@ -713,6 +744,7 @@ private:
             return {true, "start aborted"};
         }
         set_state("stopping", why, level);
+        send_feedback(TeleopFeedback::STOPPED, why);
         const auto measured = fresh_measured_ee();
         if (measured) {
             publish_equilibrium(*measured);
@@ -799,6 +831,9 @@ private:
     // driven again, so a one-tick glitch is still on the panel's banner.
     void report(const Command &c)
     {
+        if (c.event != Command::Event::kNone) {
+            send_feedback(feedback_code(c.event), c.reason);
+        }
         const Session::Mode mode = session_->mode();
         if ((mode != last_mode_ || c.act == Command::Act::kPublish) && !c.fault) {
             fault_.clear();
@@ -828,6 +863,15 @@ private:
         pending_reason_ = why;
         stop_pending_ = true;
         set_state("stopping", why, DiagnosticStatus::WARN);
+    }
+
+    void send_feedback(uint8_t event, const std::string &reason)
+    {
+        TeleopFeedback msg;
+        msg.header.stamp = get_clock()->now();
+        msg.event = event;
+        msg.reason = reason;
+        feedback_pub_->publish(msg);
     }
 
     void publish_equilibrium(const tf2::Transform &pose)
@@ -918,6 +962,7 @@ private:
     rclcpp::Subscription<lifecycle_msgs::msg::TransitionEvent>::SharedPtr transition_sub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr eq_pub_;
     rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
+    rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
     rclcpp::Client<ListControllers>::SharedPtr list_client_;
     rclcpp::Service<Trigger>::SharedPtr start_srv_;

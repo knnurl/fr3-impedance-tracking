@@ -1,0 +1,21 @@
+# One teleop event for the operator's hand. teleop_node publishes it on
+# ~/feedback; the bridge forwards it to the page, which plays a haptic
+# pattern on the controller. The operator watches the arm, not the panel, so
+# this is how they learn that a drag was accepted or the clutch dropped.
+# Faults and clamps are sent when they begin (a clamp also when it ends),
+# never once per tick.
+
+uint8 STARTED=1         # TELEOP started: calibrate along the robot's +X
+uint8 DRAG_ACCEPTED=2   # the +X drag was accepted: now left and up
+uint8 CALIBRATED=3      # the second drag was accepted: squeeze to drive
+uint8 DRAG_REJECTED=4   # a calibration drag was rejected (reason says why)
+uint8 ENGAGED=5         # the clutch engaged: the arm follows the hand
+uint8 RELEASED=6        # the clutch released: the arm holds
+uint8 FAULT=7           # a fault held the arm or dropped the clutch (reason says why)
+uint8 CLAMP_ON=8        # the target is cut at the lead cap, the box or the floor
+uint8 CLAMP_OFF=9       # no longer cut
+uint8 STOPPED=10        # TELEOP ended
+
+std_msgs/Header header
+uint8 event
+string reason
