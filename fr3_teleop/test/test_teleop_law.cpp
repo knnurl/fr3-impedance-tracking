@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -59,6 +60,23 @@ Input sample(const tf2::Vector3 &p, bool squeeze, double age_s = 0.01, uint32_t 
 const tf2::Transform kArm(tf2::Quaternion(1.0, 0.0, 0.0, 0.0), tf2::Vector3(0.45, 0.0, 0.40));
 const tf2::Vector3 kHand(0.1, 1.2, -0.3);  // somewhere in the XR space
 
+// Moves the hand from `from` to `to` in steps of at most 20 mm, as a real
+// hand does between 100 Hz ticks (the jump guard rejects teleports), and
+// returns the last tick's command. `all_none` is cleared if any tick acted.
+Command walk(Session &s, const tf2::Vector3 &from, const tf2::Vector3 &to, bool squeeze,
+             const tf2::Transform &arm = kArm, bool *all_none = nullptr)
+{
+    const int n = std::max(1, static_cast<int>(std::ceil((to - from).length() / 0.02)));
+    Command c;
+    for (int i = 1; i <= n; ++i) {
+        c = s.tick(sample(from + (to - from) * (static_cast<double>(i) / n), squeeze), arm);
+        if (all_none && c.act != Command::Act::kNone) {
+            *all_none = false;
+        }
+    }
+    return c;
+}
+
 // Both calibration drags, made physically along the robot's +X then +Y with
 // a headset at this yaw. Leaves the grip released at kHand.
 void calibrate(Session &s, double yaw)
@@ -67,10 +85,13 @@ void calibrate(Session &s, double yaw)
     const tf2::Vector3 y_end = kHand + xr_from_base(yaw, tf2::Vector3(0.0, 0.2, 0.0));
     s.tick(sample(kHand, false), kArm);
     s.tick(sample(kHand, true), kArm);
+    walk(s, kHand, x_end, true);
     s.tick(sample(x_end, false), kArm);
+    walk(s, x_end, kHand, false);
     s.tick(sample(kHand, true), kArm);
+    walk(s, kHand, y_end, true);
     s.tick(sample(y_end, false), kArm);
-    s.tick(sample(kHand, false), kArm);
+    walk(s, y_end, kHand, false);
 }
 
 }  // namespace
@@ -189,10 +210,15 @@ TEST(Session, NothingMovesWhileCalibrating)
 {
     Session s(Config{}, kArm, 0);
     const tf2::Vector3 far = kHand + tf2::Vector3(0.5, 0.0, 0.0);
-    for (const Input &in : {sample(kHand, false), sample(kHand, true), sample(far, true),
-                            sample(far, false), sample(kHand, true)}) {
-        EXPECT_EQ(s.tick(in, kArm).act, Command::Act::kNone);
-    }
+    bool all_none = true;
+    EXPECT_EQ(s.tick(sample(kHand, false), kArm).act, Command::Act::kNone);
+    EXPECT_EQ(s.tick(sample(kHand, true), kArm).act, Command::Act::kNone);
+    walk(s, kHand, far, true, kArm, &all_none);
+    EXPECT_EQ(s.tick(sample(far, false), kArm).act, Command::Act::kNone);
+    ASSERT_EQ(s.mode(), Session::Mode::kCalibrateY);  // a real drag completed
+    EXPECT_EQ(s.tick(sample(far, true), kArm).act, Command::Act::kNone);
+    walk(s, far, kHand, true, kArm, &all_none);
+    EXPECT_TRUE(all_none);
 }
 
 TEST(Session, CalibrationReachesReady)
@@ -206,12 +232,17 @@ TEST(Session, CalibrationReachesReady)
 TEST(Session, BadSecondDragRestartsCalibration)
 {
     Session s(Config{}, kArm, 0);
+    const tf2::Vector3 x_end = kHand + xr_from_base(0, {0.2, 0, 0});
+    const tf2::Vector3 minus_y = kHand + xr_from_base(0, {0, -0.2, 0});
     s.tick(sample(kHand, false), kArm);
     s.tick(sample(kHand, true), kArm);
-    s.tick(sample(kHand + xr_from_base(0, {0.2, 0, 0}), false), kArm);
+    walk(s, kHand, x_end, true);
+    s.tick(sample(x_end, false), kArm);
     ASSERT_EQ(s.mode(), Session::Mode::kCalibrateY);
+    walk(s, x_end, kHand, false);
     s.tick(sample(kHand, true), kArm);
-    const Command c = s.tick(sample(kHand + xr_from_base(0, {0, -0.2, 0}), false), kArm);
+    walk(s, kHand, minus_y, true);
+    const Command c = s.tick(sample(minus_y, false), kArm);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
     EXPECT_NE(c.reason.find("+Y drag rejected"), std::string::npos);
 }
@@ -233,8 +264,10 @@ TEST(Session, EngagingNeverJumps)
 {
     Session s(Config{}, kArm, 0);
     calibrate(s, 0.0);
-    // The hand is far from where calibration ended: only motion counts.
-    const Command c = s.tick(sample(kHand + tf2::Vector3(0.3, -0.2, 0.1), true), kArm);
+    // The hand wandered far from where calibration ended: only motion counts.
+    const tf2::Vector3 far = kHand + tf2::Vector3(0.3, -0.2, 0.1);
+    walk(s, kHand, far, false);
+    const Command c = s.tick(sample(far, true), kArm);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     expect_near(c.eq.getOrigin(), kArm.getOrigin());
 }
@@ -281,10 +314,45 @@ TEST(Session, BurstAfterAStallCannotMoveTheArm)
         EXPECT_EQ(c.act, Command::Act::kNone);
     }
     // Only release then press engages again, and without a jump.
-    EXPECT_EQ(s.tick(sample(kHand, false), kArm).act, Command::Act::kNone);
-    const Command c = s.tick(sample(kHand, true), kArm);
+    const tf2::Vector3 there = kHand + tf2::Vector3(0.15, 0, 0);
+    EXPECT_EQ(s.tick(sample(there, false), kArm).act, Command::Act::kNone);
+    const Command c = s.tick(sample(there, true), kArm);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     expect_near(c.eq.getOrigin(), kArm.getOrigin());
+}
+
+TEST(Session, TrackingJumpHoldsAndDropsTheClutch)
+{
+    Session s(Config{}, kArm, 0);
+    calibrate(s, 0.0);
+    s.tick(sample(kHand, true), kArm);
+    // A fast but real hand: 30 mm per tick keeps publishing.
+    tf2::Vector3 hand = kHand;
+    for (int i = 0; i < 2; ++i) {
+        hand += xr_from_base(0, {0.03, 0, 0});
+        ASSERT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kPublish);
+    }
+    // A relocalisation teleports the controller 200 mm.
+    hand += xr_from_base(0, {0.0, 0.2, 0});
+    const Command c = s.tick(sample(hand, true), kArm);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_NE(c.reason.find("jumped"), std::string::npos);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+    // Steady at the new place: one fault, no re-engage while still held.
+    EXPECT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kNone);
+    EXPECT_EQ(s.tick(sample(hand, false), kArm).act, Command::Act::kNone);
+    EXPECT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kPublish);
+}
+
+TEST(Session, JumpDuringCalibrationAbortsTheDrag)
+{
+    Session s(Config{}, kArm, 0);
+    s.tick(sample(kHand, false), kArm);
+    s.tick(sample(kHand, true), kArm);
+    // The drag "ends" 200 mm away in one tick: not a drag, a glitch.
+    s.tick(sample(kHand + xr_from_base(0, {0.2, 0, 0}), true), kArm);
+    s.tick(sample(kHand + xr_from_base(0, {0.2, 0, 0}), false), kArm);
+    EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
 }
 
 TEST(Session, NoInputYetIsStale)
@@ -314,7 +382,11 @@ TEST(Session, RecentreHoldsAndRecalibrates)
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
     // A grip held through the recentre does not start a drag: releasing it
     // after a valid-looking +X motion must not complete one.
-    s.tick(sample(kHand + tf2::Vector3(0, 0, -0.2), false, 0.01, 1), kArm);
+    const tf2::Vector3 fwd = kHand + tf2::Vector3(0, 0, -0.2);
+    for (int i = 1; i <= 10; ++i) {
+        s.tick(sample(kHand + (fwd - kHand) * (i / 10.0), true, 0.01, 1), kArm);
+    }
+    s.tick(sample(fwd, false, 0.01, 1), kArm);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
 }
 
@@ -323,12 +395,14 @@ TEST(Session, FastHandIsClampedToTheLeadCap)
     Session s(Config{}, kArm, 0);
     calibrate(s, 0.0);
     s.tick(sample(kHand, true), kArm);
-    const Command c = s.tick(sample(kHand + xr_from_base(0, {1.0, 0, 0}), true), kArm);
+    // The hand sweeps 1 m while the arm has not moved yet.
+    const tf2::Vector3 end = kHand + xr_from_base(0, {1.0, 0, 0});
+    const Command c = walk(s, kHand, end, true);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     EXPECT_NEAR((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.060, 1e-9);
     // The anchor is untouched: once the arm catches up, the target is where
     // the hand says (0.5 m at scale 0.5), not where the clamp left it.
     const tf2::Transform caught(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.48, 0, 0));
-    const Command later = s.tick(sample(kHand + xr_from_base(0, {1.0, 0, 0}), true), caught);
+    const Command later = s.tick(sample(end, true), caught);
     expect_near(later.eq.getOrigin(), kArm.getOrigin() + tf2::Vector3(0.5, 0, 0));
 }

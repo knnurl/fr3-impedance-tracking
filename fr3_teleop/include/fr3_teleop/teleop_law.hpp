@@ -60,6 +60,11 @@ struct Config
     double calib_min_m{0.15};
     double calib_max_slope{0.25};  // |vertical| / horizontal, ~14 deg
     double calib_axis_tol_rad{0.35};
+    // Largest hand motion between two ticks that is still a hand. 80 mm in a
+    // 10 ms tick is 8 m/s; a fast flick peaks near 2 m/s, so even two merged
+    // XR frames pass. A tracking relocalisation teleports further, and the
+    // lead cap alone would still chase it for 60 mm.
+    double max_hand_step_m{0.08};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -206,10 +211,10 @@ struct Command
 // Calibrate +X, then +Y, then READY. In READY a fresh press of the grip
 // engages: the anchor is the last pose this session published and the hand
 // position is stored. While held, target = anchor + scale * R * (hand - hand
-// at press), clamped. Releasing, stale input, or a recenter holds at the
-// measured pose and drops the clutch; after stale input the grip must be seen
-// released before a press counts again, so a burst of old poses after a stall
-// can never move the arm.
+// at press), clamped. Releasing, stale input, a tracking jump, or a recenter
+// holds at the measured pose and drops the clutch; after an input fault the
+// grip must be seen released before a press counts again, so a burst of old
+// poses after a stall can never move the arm.
 class Session
 {
 public:
@@ -229,11 +234,22 @@ public:
             return engaged ? hold(measured_ee, why) : none(why);
         }
         const bool fresh = in.age_s <= cfg_.input_timeout_s && finite_vec(in.grip_xr);
+        std::string why;
         if (!fresh) {
+            why = std::isnan(in.age_s) ? "no headset input yet" : "headset input stale";
+        } else if (has_prev_ && (in.grip_xr - prev_grip_).length() > cfg_.max_hand_step_m) {
+            why = "the controller jumped " + mm((in.grip_xr - prev_grip_).length()) +
+                  " mm in one tick - tracking glitch";
+        }
+        // After a stall the first sample is not judged against a stale one;
+        // after a jump the new place is the reference, so one glitch faults once.
+        has_prev_ = fresh;
+        if (fresh) {
+            prev_grip_ = in.grip_xr;
+        }
+        if (!why.empty()) {
             was_squeezed_ = true;  // a press only counts once a release is seen
             dragging_ = false;
-            const std::string why =
-                std::isnan(in.age_s) ? "no headset input yet" : "headset input stale";
             if (mode_ == Mode::kEngaged) {
                 mode_ = Mode::kReady;
                 return hold(measured_ee, why);
@@ -264,8 +280,8 @@ public:
                 break;
         }
         const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * cfg_.scale;
-        std::string why;
-        const tf2::Vector3 p = clamp_target(want, measured_ee.getOrigin(), cfg_, &why);
+        std::string cut;
+        const tf2::Vector3 p = clamp_target(want, measured_ee.getOrigin(), cfg_, &cut);
         const tf2::Transform eq(anchor_.getRotation(), p);
         if (!finite_pose(eq)) {
             mode_ = Mode::kReady;
@@ -273,7 +289,7 @@ public:
             return hold(measured_ee, "the target pose is not finite");
         }
         last_ = eq;
-        return {Command::Act::kPublish, eq, why};
+        return {Command::Act::kPublish, eq, cut};
     }
 
     Mode mode() const { return mode_; }
@@ -334,6 +350,8 @@ private:
     tf2::Transform last_;
     uint32_t resets_;
     bool was_squeezed_{true};
+    bool has_prev_{false};
+    tf2::Vector3 prev_grip_;
     bool dragging_{false};
     tf2::Vector3 drag_start_;
     double yaw_{NAN};
