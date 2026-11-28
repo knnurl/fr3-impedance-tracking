@@ -7,19 +7,47 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (default Release)" FORCE)
 endif()
 
-# Quest 2 teleoperation on top of the impedance controller. The teleop law is
-# header-only and tested without a robot; it reuses fr3_tracking's law for the
-# checks TRACK already proved (finite poses, norm clamps, and later the
-# joint-limit veto and the buzz meter).
+# Quest 2 teleoperation on top of the impedance controller: the XrInput
+# message the bridge publishes, the teleop law (header-only, tested without a
+# robot) and teleop_node, which streams the controller's equilibrium from it.
+# The law reuses fr3_tracking's for the checks TRACK already proved (finite
+# poses, norm clamps, the joint-limit veto and the buzz meter).
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
+find_package(franka_msgs REQUIRED)
 find_package(tf2 REQUIRED)
+find_package(tf2_geometry_msgs REQUIRED)
 find_package(fr3_tracking REQUIRED)
 
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/XrInput.msg"
+  DEPENDENCIES std_msgs geometry_msgs)
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
+
+add_executable(teleop_node src/teleop_node.cpp)
+target_include_directories(teleop_node PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_features(teleop_node PUBLIC cxx_std_17)
+ament_target_dependencies(teleop_node
+  rclcpp geometry_msgs diagnostic_msgs std_srvs controller_manager_msgs lifecycle_msgs
+  franka_msgs tf2 tf2_geometry_msgs fr3_tracking)
+target_link_libraries(teleop_node "${cpp_typesupport_target}")
+
+install(TARGETS teleop_node
+  DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/
   DESTINATION include)
 
@@ -27,6 +55,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_clang_format_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../.clang-format")
+  set(ament_cmake_flake8_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../setup.cfg")
   ament_lint_auto_find_test_dependencies()
 
   ament_add_gtest(test_teleop_law test/test_teleop_law.cpp)
@@ -34,8 +63,15 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_features(test_teleop_law PRIVATE cxx_std_17)
   ament_target_dependencies(test_teleop_law tf2 fr3_tracking)
+
+  # The real teleop_node in a fake cell with a fake headset, on DDS domain 86.
+  find_program(PYTHON3 python3 REQUIRED)
+  ament_add_test(teleop_smoke
+    COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/test/teleop_smoke.py"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 300)
 endif()
 
 ament_export_include_directories(include)
-ament_export_dependencies(tf2 fr3_tracking)
+ament_export_dependencies(rosidl_default_runtime tf2 fr3_tracking)
 ament_package()

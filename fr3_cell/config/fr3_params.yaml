@@ -95,6 +95,29 @@
     # false = the track_* gain profile is applied at START, as before.
     tracking_use_operator_gains: true
 
+    # teleop_node (fr3_teleop). It shares the cell-wide tracking_state_topic,
+    # tracking_z_floor_m and tracking_joint_lower/upper above.
+    teleop_input_topic: /teleop_bridge/xr_input
+    teleop_period_s: 0.01               # s, 100 Hz: faster than the Quest's 72 Hz frames, so the heartbeat runs on its own clock
+    teleop_input_timeout_s: 0.25        # s; the heartbeat. Older input drops the clutch (TRACK's raw timeout)
+    teleop_state_timeout_s: 0.1         # s; as tracking_state_timeout_s
+    teleop_scale: 0.5                   # robot m per hand m; at most 1, reach comes from re-grabbing
+    teleop_max_lead_m: 0.060            # m; target-to-arm cap = the worst coast if the node dies. At most the panel's 60 mm
+    teleop_max_hand_step_m: 0.08        # m per tick; 8 m/s, a tracking glitch rather than a hand
+    teleop_box_x_m: [0.20, 0.80]        # m, base frame; the panel writes its box before every START
+    teleop_box_y_m: [-0.45, 0.45]
+    teleop_box_z_max_m: 0.80
+    teleop_joint_margin_rad: 0.14       # as tracking_joint_margin_rad
+    teleop_buzz_stop_nm: 3.5            # as tracking_buzz_stop_nm
+    teleop_settle_s: 1.0                # s at the re-seeded equilibrium before the slew changes
+    teleop_profile_timeout_s: 2.0       # s per parameter or controller-manager call
+    teleop_setpoint_slew_mps: 0.10      # m/s; the arm's top speed in TELEOP. Distance / slew dominates big moves
+    teleop_setpoint_slew_rps: 0.5       # rad/s
+    teleop_damping_ratio_max: 0.5       # = track_damping_ratio: the 40 Hz wrist buzz at zeta 1.0
+    teleop_calib_min_m: 0.15            # m; a calibration drag this long keeps ~2 mm noise under 1 deg of yaw
+    teleop_calib_max_slope: 0.25        # |vertical| / horizontal of a drag, ~14 deg
+    teleop_calib_axis_tol_rad: 0.35     # rad, 20 deg; the +Y drag must land this close to +Y
+
     # --- GRIP (cell/grip_node.py) ------------------------------------------
     # The panel's GRIP grips a marked cube with the Franka Hand on the
     # impedance controller (the operator's gains), reading its pose ONCE from

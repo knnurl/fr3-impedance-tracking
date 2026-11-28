@@ -1,0 +1,908 @@
+// Copyright 2026 Kaan Ural
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Quest 2 teleoperation on the Cartesian-impedance backend.
+//
+// Streams the impedance controller's equilibrium at teleop_period_s from the
+// right controller's grip position, through the calibration, clutch,
+// heartbeat and clamps in teleop_law.hpp; this file is only their plumbing.
+// It is built the way tracking_node is, because the same properties are
+// load-bearing:
+//
+//   * THE OPERATOR. The node comes up idle and publishes NOTHING until
+//     ~/start_teleop, which only the panel calls. Every hold publishes the
+//     measured pose once, because a silent publisher lets the controller
+//     keep slewing to the last target.
+//   * THREADING. ~/start_teleop blocks on the controller manager and the
+//     controller's parameter service, so the node is spun by a
+//     MultiThreadedExecutor and STOP has its own callback group: a STOP is
+//     never queued behind a START.
+//   * THE GAINS. START snapshots what it changes (the slew, and damping when
+//     it caps it) and STOP puts it back, including on Ctrl-C.
+//
+// Subscriptions only store the latest message and its arrival; all work
+// happens in the timer - except the buzz meter, which must see every 1 kHz
+// robot state.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <rclcpp/rclcpp.hpp>
+#include <controller_manager_msgs/srv/list_controllers.hpp>
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <diagnostic_msgs/msg/key_value.hpp>
+#include <franka_msgs/msg/franka_robot_state.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <lifecycle_msgs/msg/transition_event.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <tf2/LinearMath/Transform.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
+#include "fr3_teleop/msg/xr_input.hpp"
+#include "fr3_teleop/teleop_law.hpp"
+#include "fr3_tracking/tracking_law.hpp"
+
+using namespace std::chrono_literals;
+using controller_manager_msgs::srv::ListControllers;
+using diagnostic_msgs::msg::DiagnosticStatus;
+using fr3_teleop::msg::XrInput;
+using std_srvs::srv::Trigger;
+using teleop_law::Command;
+using teleop_law::Session;
+
+struct Params
+{
+    std::string base_frame;
+    std::string impedance_controller;
+    std::string equilibrium_topic;
+    std::string input_topic;
+    std::string state_topic;
+    double period_s{0.01};
+    double input_timeout_s{0.25};
+    double state_timeout_s{0.1};
+    double scale{0.5};
+    double max_lead_m{0.060};
+    double max_hand_step_m{0.08};
+    double z_floor_m{0.10};
+    std::vector<double> box_x_m, box_y_m;  // START re-reads them
+    double box_z_max_m{0.80};
+    std::vector<double> joint_lower, joint_upper;
+    double joint_margin_rad{0.14};
+    double buzz_stop_nm{3.5};
+    double settle_s{1.0};
+    double profile_timeout_s{2.0};
+    double slew_mps{0.10};
+    double slew_rps{0.5};
+    double damping_ratio_max{0.5};
+    double calib_min_m{0.15};
+    double calib_max_slope{0.25};
+    double calib_axis_tol_rad{0.35};
+};
+
+const char *mode_name(Session::Mode mode)
+{
+    switch (mode) {
+        case Session::Mode::kCalibrateX:
+            return "calibrate_x";
+        case Session::Mode::kCalibrateY:
+            return "calibrate_y";
+        case Session::Mode::kReady:
+            return "ready";
+        case Session::Mode::kEngaged:
+            return "engaged";
+    }
+    return "?";
+}
+
+class TeleopNode : public rclcpp::Node
+{
+public:
+    explicit TeleopNode(const rclcpp::NodeOptions &options) : Node("teleop_node", options)
+    {
+        load_params();
+        // Only the joint limits and margin of tracking_law's Config are read,
+        // by joint_limit_veto.
+        std::copy_n(params_.joint_lower.begin(), 7, joint_cfg_.joint_lower.begin());
+        std::copy_n(params_.joint_upper.begin(), 7, joint_cfg_.joint_upper.begin());
+        joint_cfg_.joint_margin_rad = params_.joint_margin_rad;
+
+        srv_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        stop_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        param_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        tick_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+
+        rclcpp::SubscriptionOptions sub_options;
+        sub_options.callback_group = tick_group_;
+        input_sub_ = create_subscription<XrInput>(
+            params_.input_topic, rclcpp::QoS(1),
+            [this](XrInput::SharedPtr msg) {
+                std::lock_guard<std::mutex> lock(input_mutex_);
+                latest_input_ = *msg;
+                latest_input_arrival_ = std::chrono::steady_clock::now();
+            },
+            sub_options);
+        state_sub_ = create_subscription<franka_msgs::msg::FrankaRobotState>(
+            params_.state_topic, rclcpp::QoS(1),
+            [this](franka_msgs::msg::FrankaRobotState::SharedPtr msg) {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                tf2::fromMsg(msg->o_t_ee.pose, latest_ee_);
+                has_state_ = true;
+                const auto &js = msg->measured_joint_state;
+                has_joints_ = js.position.size() >= 7 && js.velocity.size() >= 7;
+                if (has_joints_) {
+                    std::copy_n(js.position.begin(), 7, latest_q_.begin());
+                    std::copy_n(js.velocity.begin(), 7, latest_dq_.begin());
+                }
+                if (js.effort.size() >= tracking_law::BuzzMeter::kJoints) {
+                    std::array<double, tracking_law::BuzzMeter::kJoints> tau;
+                    std::copy_n(js.effort.begin(), tau.size(), tau.begin());
+                    buzz_nm_ = buzz_.update(tau, &buzz_joint_);
+                }
+                latest_state_arrival_ = std::chrono::steady_clock::now();
+            },
+            sub_options);
+
+        // If the controller leaves ACTIVE (a RELEASE, a crash, another
+        // client's switch), teleop ends by itself: an orphaned session would
+        // resume streaming at the next activation with nobody holding the grip.
+        rclcpp::SubscriptionOptions transition_options;
+        transition_options.callback_group = stop_group_;
+        transition_sub_ = create_subscription<lifecycle_msgs::msg::TransitionEvent>(
+            "/" + params_.impedance_controller + "/transition_event", rclcpp::QoS(10),
+            [this](lifecycle_msgs::msg::TransitionEvent::SharedPtr msg) {
+                if ((!active_ && !starting_) ||
+                    msg->goal_state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE) {
+                    return;
+                }
+                halt_teleop(params_.impedance_controller + " left ACTIVE (now '" +
+                                msg->goal_state.label + "')",
+                            true);
+            },
+            transition_options);
+
+        eq_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(params_.equilibrium_topic,
+                                                                    rclcpp::QoS(1));
+        status_pub_ = create_publisher<DiagnosticStatus>(
+            "~/status", rclcpp::QoS(1).reliable().transient_local());
+        param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
+            this, params_.impedance_controller, rmw_qos_profile_parameters, param_group_);
+        list_client_ = create_client<ListControllers>(
+            "/controller_manager/list_controllers", rmw_qos_profile_services_default, param_group_);
+
+        start_srv_ = create_service<Trigger>(
+            "~/start_teleop",
+            [this](const std::shared_ptr<Trigger::Request>,
+                   std::shared_ptr<Trigger::Response> res) { on_start(res); },
+            rmw_qos_profile_services_default, srv_group_);
+        stop_srv_ = create_service<Trigger>(
+            "~/stop_teleop",
+            [this](const std::shared_ptr<Trigger::Request>,
+                   std::shared_ptr<Trigger::Response> res) {
+                const auto [ok, msg] = halt_teleop("stopped from ~/stop_teleop", false);
+                res->success = ok;
+                res->message = msg;
+            },
+            rmw_qos_profile_services_default, stop_group_);
+
+        timer_ = create_wall_timer(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::duration<double>(params_.period_s)),
+            [this]() { tick(); }, tick_group_);
+        // ~5 Hz, so a late subscriber and a dead node both show. It also
+        // finishes a buzz stop: tick() holds control_mutex_, which
+        // halt_teleop() takes, so it cannot restore the gains itself.
+        status_timer_ = create_wall_timer(
+            200ms,
+            [this]() {
+                if (stop_pending_) {
+                    halt_teleop("", true);
+                }
+                publish_status();
+            },
+            stop_group_);
+
+        // A PRE-shutdown callback still has a spinning executor, so the
+        // restore's reply can arrive; on_shutdown runs too late for that.
+        get_node_base_interface()->get_context()->add_pre_shutdown_callback([this]() {
+            const auto [ok, msg] = halt_teleop("the node is shutting down", false);
+            (void)ok;
+            if (msg.find("NOT restored") != std::string::npos) {
+                RCLCPP_FATAL(get_logger(),
+                             "Shutting down with the teleop slew STILL IN FORCE (%s).",
+                             msg.c_str());
+            }
+        });
+        RCLCPP_INFO(get_logger(),
+                    "Teleop node idle: nothing is published until ~/start_teleop. %.0f Hz, "
+                    "scale %.2f, heartbeat %.2f s, lead cap %.0f mm.",
+                    1.0 / params_.period_s, params_.scale, params_.input_timeout_s,
+                    params_.max_lead_m * 1000.0);
+        publish_status();
+    }
+
+    ~TeleopNode() override { halt_teleop("the node is shutting down", false); }
+
+private:
+    // ── configuration ───────────────────────────────────────────────────
+
+    void load_params()
+    {
+        auto &p = params_;
+        // Every value comes from the yaml: a missing key is a refusal that
+        // names it, never a silent C++ default.
+        auto get = [this](const std::string &name, auto &field) {
+            if (!get_parameter(name, field)) {
+                throw std::runtime_error(name + " is missing - it must be set in the params yaml");
+            }
+        };
+        get("BASE_FRAME_ID", p.base_frame);
+        get("impedance_controller", p.impedance_controller);
+        get("equilibrium_topic", p.equilibrium_topic);
+        get("teleop_input_topic", p.input_topic);
+        // The cell-wide values TRACK uses too, so the floor and the joint
+        // limits have one source.
+        get("tracking_state_topic", p.state_topic);
+        get("tracking_z_floor_m", p.z_floor_m);
+        get("tracking_joint_lower", p.joint_lower);
+        get("tracking_joint_upper", p.joint_upper);
+        get("teleop_period_s", p.period_s);
+        get("teleop_input_timeout_s", p.input_timeout_s);
+        get("teleop_state_timeout_s", p.state_timeout_s);
+        get("teleop_scale", p.scale);
+        get("teleop_max_lead_m", p.max_lead_m);
+        get("teleop_max_hand_step_m", p.max_hand_step_m);
+        get("teleop_box_x_m", p.box_x_m);
+        get("teleop_box_y_m", p.box_y_m);
+        get("teleop_box_z_max_m", p.box_z_max_m);
+        get("teleop_joint_margin_rad", p.joint_margin_rad);
+        get("teleop_buzz_stop_nm", p.buzz_stop_nm);
+        get("teleop_settle_s", p.settle_s);
+        get("teleop_profile_timeout_s", p.profile_timeout_s);
+        get("teleop_setpoint_slew_mps", p.slew_mps);
+        get("teleop_setpoint_slew_rps", p.slew_rps);
+        get("teleop_damping_ratio_max", p.damping_ratio_max);
+        get("teleop_calib_min_m", p.calib_min_m);
+        get("teleop_calib_max_slope", p.calib_max_slope);
+        get("teleop_calib_axis_tol_rad", p.calib_axis_tol_rad);
+
+        auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
+        const std::pair<const char *, double> must_be_positive[] = {
+            {"teleop_period_s", p.period_s},
+            {"teleop_input_timeout_s", p.input_timeout_s},
+            {"teleop_state_timeout_s", p.state_timeout_s},
+            {"teleop_max_lead_m", p.max_lead_m},
+            {"teleop_max_hand_step_m", p.max_hand_step_m},
+            {"teleop_buzz_stop_nm", p.buzz_stop_nm},
+            {"teleop_setpoint_slew_mps", p.slew_mps},
+            {"teleop_setpoint_slew_rps", p.slew_rps},
+            {"teleop_damping_ratio_max", p.damping_ratio_max},
+            {"teleop_calib_min_m", p.calib_min_m}};
+        for (const auto &[name, v] : must_be_positive) {
+            if (!positive(v)) {
+                throw std::runtime_error(std::string(name) + " must be finite and positive");
+            }
+        }
+        // Scaling up would amplify the operator's tremor and the tracking
+        // noise into the arm; reach comes from re-grabbing instead.
+        if (!(p.scale > 0.0 && p.scale <= 1.0)) {
+            throw std::runtime_error("teleop_scale must be in (0, 1]");
+        }
+        // The same ceiling TRACK and the panel hold the equilibrium lead to.
+        if (p.max_lead_m > 0.060) {
+            throw std::runtime_error("teleop_max_lead_m must not exceed the panel's 60 mm cap");
+        }
+        if (p.joint_lower.size() != 7 || p.joint_upper.size() != 7) {
+            throw std::runtime_error("tracking_joint_lower/upper need 7 entries each");
+        }
+        if (!std::isfinite(p.joint_margin_rad) || p.joint_margin_rad < 0.0 ||
+            p.joint_margin_rad > 0.5) {
+            throw std::runtime_error("teleop_joint_margin_rad must be in [0, 0.5]");
+        }
+    }
+
+    // ── the impedance controller's parameters (as tracking_node) ────────
+
+    std::pair<bool, std::string> apply_params(const std::vector<rclcpp::Parameter> &values)
+    {
+        if (!param_client_->wait_for_service(1s)) {
+            return {false, params_.impedance_controller +
+                               " is not answering - is the controller spawned?"};
+        }
+        auto future = param_client_->set_parameters_atomically(values);
+        if (future.wait_for(std::chrono::duration<double>(params_.profile_timeout_s)) !=
+            std::future_status::ready) {
+            return {false, "the impedance controller did not answer"};
+        }
+        const auto result = future.get();
+        return {result.successful, result.successful ? std::string("applied") : result.reason};
+    }
+
+    std::optional<std::vector<rclcpp::Parameter>> read_controller_params(
+        const std::vector<std::string> &names)
+    {
+        if (!param_client_->wait_for_service(1s)) {
+            return std::nullopt;
+        }
+        auto future = param_client_->get_parameters(names);
+        if (future.wait_for(std::chrono::duration<double>(params_.profile_timeout_s)) !=
+            std::future_status::ready) {
+            return std::nullopt;
+        }
+        const auto values = future.get();
+        if (values.size() != names.size()) {
+            return std::nullopt;
+        }
+        for (const auto &value : values) {
+            if (value.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+                return std::nullopt;
+            }
+        }
+        return values;
+    }
+
+    std::string controller_inactive()
+    {
+        if (!list_client_->wait_for_service(1s)) {
+            return "the controller manager is not answering - is ros2_control up?";
+        }
+        auto future =
+            list_client_->async_send_request(std::make_shared<ListControllers::Request>());
+        if (future.wait_for(std::chrono::duration<double>(params_.profile_timeout_s)) !=
+            std::future_status::ready) {
+            return "the controller manager did not answer";
+        }
+        const auto response = future.get();  // named: see tracking_node's 09-23 segfault
+        for (const auto &c : response->controller) {
+            if (c.name == params_.impedance_controller) {
+                return c.state == "active" ? std::string()
+                                           : params_.impedance_controller + " is " + c.state +
+                                                 ", not active - put the arm on it first";
+            }
+        }
+        return params_.impedance_controller + " is not loaded";
+    }
+
+    // ── freshness ───────────────────────────────────────────────────────
+
+    std::optional<tf2::Transform> fresh_measured_ee()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!has_state_) {
+            return std::nullopt;
+        }
+        const double age =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - latest_state_arrival_)
+                .count();
+        if (age > params_.state_timeout_s) {
+            return std::nullopt;
+        }
+        return latest_ee_;
+    }
+
+    std::optional<std::pair<std::array<double, 7>, std::array<double, 7>>> fresh_joints()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const double age =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - latest_state_arrival_)
+                .count();
+        if (!has_joints_ || age > params_.state_timeout_s) {
+            return std::nullopt;
+        }
+        return std::make_pair(latest_q_, latest_dq_);
+    }
+
+    double buzz_level(int *joint = nullptr)
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (joint) {
+            *joint = buzz_joint_;
+        }
+        return buzz_nm_;
+    }
+
+    // The newest headset sample for the law. Its age is from the bridge's
+    // header stamp, which is PC time at arrival in the bridge, so it also
+    // counts the bridge-to-node hop; arrival here only when the stamp is
+    // unusable (zero, or from the future).
+    teleop_law::Input latest_input()
+    {
+        std::lock_guard<std::mutex> lock(input_mutex_);
+        teleop_law::Input in;
+        if (!latest_input_) {
+            return in;  // age NaN: no input yet
+        }
+        const auto &m = *latest_input_;
+        in.grip_xr = tf2::Vector3(m.grip.position.x, m.grip.position.y, m.grip.position.z);
+        in.tracked = m.tracked;
+        in.squeeze = m.squeeze;
+        in.space_resets = m.space_resets;
+        in.age_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - latest_input_arrival_)
+                .count();
+        const rclcpp::Time stamp(m.header.stamp);
+        if (stamp.nanoseconds() != 0) {
+            try {
+                const double stamp_age = (get_clock()->now() - stamp).seconds();
+                if (stamp_age >= -0.05) {
+                    in.age_s = std::max(in.age_s, stamp_age);
+                }
+            } catch (const std::exception &) {
+                // mismatched clock types (sim time): arrival age stands
+            }
+        }
+        return in;
+    }
+
+    // ── START and STOP ──────────────────────────────────────────────────
+
+    void on_start(const std::shared_ptr<Trigger::Response> &res)
+    {
+        {
+            std::lock_guard<std::mutex> lock(control_mutex_);
+            if (active_ || restore_) {
+                res->success = false;
+                res->message = active_ ? "already in teleop"
+                                       : "the last session is still stopping - try again";
+                return;
+            }
+            starting_ = true;
+            start_aborted_ = false;
+            set_state("starting", "", DiagnosticStatus::OK);
+        }
+        const std::string why = start_session();
+        bool aborted = false;
+        {
+            std::lock_guard<std::mutex> lock(control_mutex_);
+            starting_ = false;
+            aborted = start_aborted_;
+        }
+        res->success = why.empty();
+        res->message = why.empty() ? "teleop - calibrate: drag along the robot's +X" : why;
+        if (!why.empty() && !aborted) {
+            set_state("idle", why, DiagnosticStatus::ERROR);
+        }
+    }
+
+    std::string start_session()
+    {
+        const std::string inactive = controller_inactive();
+        if (!inactive.empty()) {
+            return inactive;
+        }
+        // The panel's box for this session, read here and only here.
+        std::vector<double> box_x = params_.box_x_m, box_y = params_.box_y_m;
+        double box_z_max = params_.box_z_max_m;
+        get_parameter("teleop_box_x_m", box_x);
+        get_parameter("teleop_box_y_m", box_y);
+        get_parameter("teleop_box_z_max_m", box_z_max);
+        if (box_x.size() != 2 || box_y.size() != 2 || !(box_x[0] < box_x[1]) ||
+            !(box_y[0] < box_y[1]) || !(box_z_max > params_.z_floor_m)) {
+            return "teleop_box_x_m/y_m need [min, max] and teleop_box_z_max_m must sit above "
+                   "the Z floor";
+        }
+        const auto measured = fresh_measured_ee();
+        if (!measured) {
+            return "no fresh robot state on " + params_.state_topic;
+        }
+        // Clamping into the box keeps the target within the lead cap only
+        // while the arm itself is inside it (teleop_law::clamp_target).
+        const tf2::Vector3 &p = measured->getOrigin();
+        if (p.x() < box_x[0] || p.x() > box_x[1] || p.y() < box_y[0] || p.y() > box_y[1] ||
+            p.z() < params_.z_floor_m || p.z() > box_z_max) {
+            return "the arm is outside the teleop box - move it inside before TELEOP";
+        }
+        const teleop_law::Input in = latest_input();
+        if (!(in.age_s <= params_.input_timeout_s)) {
+            return "no fresh headset input on " + params_.input_topic +
+                   " - is the bridge running and the page in VR?";
+        }
+        if (!in.tracked) {
+            return "the controller is not tracked - bring it into the headset's view";
+        }
+        if (in.squeeze) {
+            return "release the grip before TELEOP";
+        }
+        const auto floating = read_controller_params({"float_mode"});
+        if (!floating) {
+            return "could not read float_mode from " + params_.impedance_controller;
+        }
+        if (floating->front().as_bool()) {
+            return "the controller is in float_mode - press HOLD first";
+        }
+        const auto snapshot = read_controller_params({"k_pos_tool", "k_rot_tool", "damping_ratio",
+                                                      "setpoint_slew_mps", "setpoint_slew_rps"});
+        if (!snapshot) {
+            return "could not read the current gains from " + params_.impedance_controller +
+                   " - refusing to change what cannot be put back";
+        }
+        auto axes = [](const rclcpp::Parameter &prm) {
+            const auto k = prm.as_double_array();
+            return k.size() == 3 ? tf2::Vector3(k[0], k[1], k[2]) : tf2::Vector3(0, 0, 0);
+        };
+        const tf2::Vector3 k_pos = axes((*snapshot)[0]);
+        const tf2::Vector3 k_rot = axes((*snapshot)[1]);
+        if (!(k_pos.length() > 0.0) || !(k_rot.length() > 0.0)) {
+            return "the stiffness in force is zero - apply gains before TELEOP";
+        }
+        {
+            std::lock_guard<std::mutex> lock(control_mutex_);
+            if (start_aborted_) {
+                return "stopped during start";
+            }
+            restore_ = snapshot;
+            k_pos_axes_ = k_pos;
+            k_rot_axes_ = k_rot;
+        }
+
+        // Re-seed at the arm and settle before any parameter changes, as
+        // TRACK does. This published pose is what the session anchors on.
+        const tf2::Transform seed = *measured;
+        publish_equilibrium(seed);
+        std::this_thread::sleep_for(std::chrono::duration<double>(params_.settle_s));
+        {
+            std::lock_guard<std::mutex> lock(control_mutex_);
+            if (start_aborted_) {
+                return "stopped during start";
+            }
+        }
+        // The operator's stiffness stays; teleop sets its own slew, and caps
+        // damping as TRACK does (the 40 Hz wrist buzz at zeta 1.0 when the
+        // wrist moves).
+        std::vector<rclcpp::Parameter> session{{"setpoint_slew_mps", params_.slew_mps},
+                                               {"setpoint_slew_rps", params_.slew_rps}};
+        const double zeta_op = (*snapshot)[2].as_double();
+        if (zeta_op > params_.damping_ratio_max) {
+            session.emplace_back("damping_ratio", params_.damping_ratio_max);
+        }
+        const auto [ok, reason] = apply_params(session);
+
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (start_aborted_) {
+            const auto [back, why_not] = apply_params(*snapshot);
+            if (!back) {
+                set_state("idle", "stopped during start - gains NOT restored: " + why_not,
+                          DiagnosticStatus::WARN);
+                return "stopped during start, but the gains were NOT restored: " + why_not;
+            }
+            return "stopped during start, gains restored";
+        }
+        if (!ok) {
+            restore_.reset();
+            return "the controller refused the teleop slew: " + reason;
+        }
+
+        teleop_law::Config cfg;
+        cfg.scale = params_.scale;
+        cfg.input_timeout_s = params_.input_timeout_s;
+        cfg.max_lead_m = params_.max_lead_m;
+        cfg.max_hand_step_m = params_.max_hand_step_m;
+        cfg.z_floor_m = params_.z_floor_m;
+        cfg.box_x_min = box_x[0];
+        cfg.box_x_max = box_x[1];
+        cfg.box_y_min = box_y[0];
+        cfg.box_y_max = box_y[1];
+        cfg.box_z_max = box_z_max;
+        cfg.calib_min_m = params_.calib_min_m;
+        cfg.calib_max_slope = params_.calib_max_slope;
+        cfg.calib_axis_tol_rad = params_.calib_axis_tol_rad;
+        session_.emplace(cfg, seed, latest_input().space_resets);
+        last_mode_ = session_->mode();
+        fault_.clear();
+        active_ = true;  // last: everything the tick reads is in place
+        set_state(mode_name(last_mode_), "drag along the robot's +X", DiagnosticStatus::OK);
+        RCLCPP_INFO(get_logger(),
+                    "TELEOP: slew %.3f m/s, scale %.2f, box x [%.2f, %.2f] y [%.2f, %.2f] z "
+                    "[%.2f, %.2f] m. Calibrate: drag along the robot's +X, then +Y.",
+                    params_.slew_mps, params_.scale, box_x[0], box_x[1], box_y[0], box_y[1],
+                    params_.z_floor_m, box_z_max);
+        return {};
+    }
+
+    // Stop publishing, hold where the arm is, put the gains back. Always
+    // succeeds: publishing halts whatever the controller says.
+    std::pair<bool, std::string> halt_teleop(std::string why, bool fault)
+    {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (starting_) {
+            start_aborted_ = true;
+        }
+        if (stop_pending_.exchange(false)) {
+            why = pending_reason_;
+            fault = true;
+        }
+        const uint8_t level = fault ? DiagnosticStatus::WARN : DiagnosticStatus::OK;
+        const bool was_active = active_.exchange(false);
+        session_.reset();
+        if (!was_active && !restore_) {
+            if (!starting_) {
+                return {true, "teleop was not running"};
+            }
+            set_state("idle", why, level);
+            return {true, "start aborted"};
+        }
+        set_state("stopping", why, level);
+        const auto measured = fresh_measured_ee();
+        if (measured) {
+            publish_equilibrium(*measured);
+        } else {
+            RCLCPP_WARN(get_logger(),
+                        "No fresh robot state at stop - the equilibrium is left "
+                        "where it was.");
+        }
+        if (!restore_) {
+            set_state("idle", why, level);
+            return {true, "teleop stopped"};
+        }
+        const auto [ok, reason] = apply_params(*restore_);
+        restore_.reset();
+        if (!ok) {
+            RCLCPP_ERROR(get_logger(), "Teleop stopped, but the gains were NOT restored (%s).",
+                         reason.c_str());
+            set_state("idle", why + " - gains NOT restored: " + reason, DiagnosticStatus::WARN);
+            return {true, "teleop stopped, but the gains were NOT restored: " + reason};
+        }
+        set_state("idle", why, level);
+        return {true, "teleop stopped, gains restored"};
+    }
+
+    // ── the loop ────────────────────────────────────────────────────────
+
+    void tick()
+    {
+        if (!active_) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!active_ || !session_) {
+            return;
+        }
+        const auto measured = fresh_measured_ee();
+        int buzz_joint = 0;
+        const double buzz_nm = buzz_level(&buzz_joint);
+        if (buzz_nm > params_.buzz_stop_nm) {
+            char why[160];
+            std::snprintf(why, sizeof(why),
+                          "buzz: J%d %.2f Nm rms above 20 Hz (stop at %.2f Nm) - teleop stopped",
+                          buzz_joint + 1, buzz_nm, params_.buzz_stop_nm);
+            stop_from_tick(measured, why);
+            return;
+        }
+        Command c;
+        if (!measured) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Robot state stale on %s.",
+                                 params_.state_topic.c_str());
+            c = session_->interrupt("robot state stale");
+        } else {
+            const auto joints = fresh_joints();
+            const teleop_law::Veto veto = [&](const tf2::Transform &eq) -> std::string {
+                if (!joints) {
+                    return "no joint state to check the joint limits against";
+                }
+                std::string no =
+                    tracking_law::joint_limit_veto(joints->first, joints->second, eq, *measured,
+                                                   joint_cfg_, k_pos_axes_, k_rot_axes_);
+                // The shared veto speaks to TRACK's operator.
+                const auto hint = no.find(" - move the marker");
+                if (hint != std::string::npos) {
+                    no = no.substr(0, hint) + " - move the hand back";
+                }
+                return no;
+            };
+            c = session_->tick(latest_input(), *measured, veto);
+            if (c.act != Command::Act::kNone) {
+                publish_equilibrium(c.eq);
+            }
+            if (c.fault) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "%s", c.reason.c_str());
+            }
+            std::lock_guard<std::mutex> status_lock(status_mutex_);
+            lead_mm_ = c.act == Command::Act::kPublish
+                           ? (c.eq.getOrigin() - measured->getOrigin()).length() * 1000.0
+                           : 0.0;
+        }
+        report(c);
+    }
+
+    // A fault reason stays on ~/status until the mode moves on or the arm is
+    // driven again, so a one-tick glitch is still on the panel's banner.
+    void report(const Command &c)
+    {
+        const Session::Mode mode = session_->mode();
+        if ((mode != last_mode_ || c.act == Command::Act::kPublish) && !c.fault) {
+            fault_.clear();
+        }
+        if (c.fault) {
+            fault_ = c.reason;
+        }
+        last_mode_ = mode;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            yaw_deg_ = session_->yaw_rad() * 180.0 / M_PI;
+        }
+        const std::string reason = !fault_.empty() ? fault_ : c.reason;
+        set_state(mode_name(mode), reason,
+                  fault_.empty() ? DiagnosticStatus::OK : DiagnosticStatus::WARN);
+    }
+
+    // Ends teleop from inside tick(), holding where the arm is. The gain
+    // restore needs the lock this tick holds; the status timer finishes it.
+    void stop_from_tick(const std::optional<tf2::Transform> &measured, const std::string &why)
+    {
+        RCLCPP_WARN(get_logger(), "Stopping teleop: %s", why.c_str());
+        if (measured) {
+            publish_equilibrium(*measured);
+        }
+        active_ = false;
+        pending_reason_ = why;
+        stop_pending_ = true;
+        set_state("stopping", why, DiagnosticStatus::WARN);
+    }
+
+    void publish_equilibrium(const tf2::Transform &pose)
+    {
+        geometry_msgs::msg::PoseStamped msg;
+        msg.header.stamp = get_clock()->now();
+        msg.header.frame_id = params_.base_frame;
+        // The controller drops any pose whose |q| is outside 1.0 +/- 0.1.
+        tf2::Transform normalised = pose;
+        normalised.setRotation(pose.getRotation().normalized());
+        tf2::toMsg(normalised, msg.pose);
+        eq_pub_->publish(msg);
+    }
+
+    // ── ~/status ────────────────────────────────────────────────────────
+
+    // Published at once when the state or level changes, so the panel's
+    // banner never lags a fault; a new reason alone rides the 5 Hz timer, or
+    // a clamp whose reason quotes a live distance would publish at 100 Hz.
+    void set_state(const std::string &state, const std::string &reason, uint8_t level)
+    {
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            const bool changed = state_ != state || level_ != level;
+            state_ = state;
+            reason_ = reason;
+            level_ = level;
+            if (!changed) {
+                return;
+            }
+        }
+        publish_status();
+    }
+
+    void publish_status()
+    {
+        double input_age = NAN;
+        {
+            std::lock_guard<std::mutex> lock(input_mutex_);
+            if (latest_input_) {
+                input_age = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                          latest_input_arrival_)
+                                .count();
+            }
+        }
+        const double buzz = buzz_level();
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        DiagnosticStatus msg;
+        msg.level = level_;
+        msg.name = get_name();
+        msg.message = reason_.empty() ? state_ : state_ + " - " + reason_;
+        auto add = [&msg](const std::string &key, const std::string &value) {
+            diagnostic_msgs::msg::KeyValue kv;
+            kv.key = key;
+            kv.value = value;
+            msg.values.push_back(kv);
+        };
+        auto num = [](double v, int decimals) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.*f", decimals, v);
+            return std::string(buf);
+        };
+        add("state", state_);
+        add("reason", reason_);
+        add("input_age_s", num(input_age, 3));
+        add("yaw_deg", num(yaw_deg_, 1));
+        add("lead_mm", num(lead_mm_, 1));
+        add("buzz_nm", num(buzz, 2));
+        add("scale", num(params_.scale, 2));
+        add("slew_mps", num(params_.slew_mps, 3));
+        status_pub_->publish(msg);
+    }
+
+    // ── state ───────────────────────────────────────────────────────────
+
+    Params params_;
+    tracking_law::Config joint_cfg_;
+    std::mutex control_mutex_;  // serialises STOP against the tick; guards restore_
+    std::optional<std::vector<rclcpp::Parameter>> restore_;
+
+    rclcpp::CallbackGroup::SharedPtr srv_group_;
+    rclcpp::CallbackGroup::SharedPtr stop_group_;
+    rclcpp::CallbackGroup::SharedPtr param_group_;
+    rclcpp::CallbackGroup::SharedPtr tick_group_;
+
+    rclcpp::Subscription<XrInput>::SharedPtr input_sub_;
+    rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_sub_;
+    rclcpp::Subscription<lifecycle_msgs::msg::TransitionEvent>::SharedPtr transition_sub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr eq_pub_;
+    rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
+    rclcpp::AsyncParametersClient::SharedPtr param_client_;
+    rclcpp::Client<ListControllers>::SharedPtr list_client_;
+    rclcpp::Service<Trigger>::SharedPtr start_srv_;
+    rclcpp::Service<Trigger>::SharedPtr stop_srv_;
+    rclcpp::TimerBase::SharedPtr timer_;
+    rclcpp::TimerBase::SharedPtr status_timer_;
+
+    std::mutex input_mutex_;
+    std::optional<XrInput> latest_input_;
+    std::chrono::steady_clock::time_point latest_input_arrival_;
+
+    std::mutex state_mutex_;
+    tf2::Transform latest_ee_;
+    tracking_law::BuzzMeter buzz_;
+    double buzz_nm_{0.0};
+    int buzz_joint_{0};
+    bool has_state_{false};
+    std::array<double, 7> latest_q_{};
+    std::array<double, 7> latest_dq_{};
+    bool has_joints_{false};
+    std::chrono::steady_clock::time_point latest_state_arrival_;
+
+    std::atomic<bool> active_{false};
+    std::atomic<bool> starting_{false};
+    bool start_aborted_{false};
+    std::atomic<bool> stop_pending_{false};
+    std::string pending_reason_;
+    // Tick thread (under control_mutex_), and START before active_ goes true.
+    std::optional<Session> session_;
+    Session::Mode last_mode_{Session::Mode::kCalibrateX};
+    std::string fault_;
+    tf2::Vector3 k_pos_axes_{0.0, 0.0, 0.0};
+    tf2::Vector3 k_rot_axes_{0.0, 0.0, 0.0};
+
+    std::mutex status_mutex_;
+    std::string state_{"idle"};
+    std::string reason_;
+    uint8_t level_{DiagnosticStatus::OK};
+    double yaw_deg_{NAN};
+    double lead_mm_{0.0};
+};
+
+int main(int argc, char **argv)
+{
+    rclcpp::init(argc, argv);
+    rclcpp::NodeOptions node_options;
+    // Without this get_parameter finds nothing and the yaml is ignored.
+    node_options.automatically_declare_parameters_from_overrides(true);
+    auto node = std::make_shared<TeleopNode>(node_options);
+    // MUST be multi-threaded: ~/start_teleop blocks on service replies that
+    // only another executor thread can deliver.
+    rclcpp::executors::MultiThreadedExecutor executor;
+    executor.add_node(node);
+    executor.spin();
+    executor.remove_node(node);
+    rclcpp::shutdown();
+    return 0;
+}

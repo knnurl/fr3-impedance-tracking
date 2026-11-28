@@ -3,14 +3,26 @@
 <package format="3">
   <name>fr3_teleop</name>
   <version>0.1.0</version>
-  <description>Quest 2 teleoperation of the Franka FR3 on the impedance controller: the teleop law (WebXR-to-base frames, yaw calibration, clutch with relative mapping, clamps), unit-tested without a robot.</description>
+  <description>Quest 2 teleoperation of the Franka FR3 on the impedance controller: the XrInput message, the teleop law (WebXR-to-base frames, yaw calibration, clutch with relative mapping, heartbeat, clamps) and teleop_node, which streams the controller's equilibrium from it.</description>
   <maintainer email="k.ural1@salford.ac.uk">Kaan Ural</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>rosidl_default_generators</buildtool_depend>
 
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>controller_manager_msgs</depend>
+  <depend>lifecycle_msgs</depend>
+  <depend>franka_msgs</depend>
   <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
   <depend>fr3_tracking</depend>
+
+  <exec_depend>rosidl_default_runtime</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
@@ -19,6 +31,9 @@
   <test_depend>ament_cmake_lint_cmake</test_depend>
   <test_depend>ament_cmake_xmllint</test_depend>
   <test_depend>ament_cmake_copyright</test_depend>
+  <test_depend>ament_cmake_flake8</test_depend>
+
+  <member_of_group>rosidl_interface_packages</member_of_group>
 
   <export>
     <build_type>ament_cmake</build_type>
