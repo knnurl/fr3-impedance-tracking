@@ -59,11 +59,14 @@ struct Config
     double box_y_min{-1e9}, box_y_max{1e9};
     double box_z_max{1e9};
     // Calibration drags: long enough that ~2 mm of tracking noise is under a
-    // degree of yaw, flat enough to be a horizontal direction, and the second
-    // within this angle of the robot's +Y.
+    // degree of yaw. The first is level (it is a horizontal direction); the
+    // second goes to the robot's left within calib_axis_tol_rad of +Y AND
+    // climbs between the two rise angles, so a vertical mirror shows too.
     double calib_min_m{0.15};
     double calib_max_slope{0.25};  // |vertical| / horizontal, ~14 deg
     double calib_axis_tol_rad{0.35};
+    double calib_rise_min_rad{0.35};  // ~20 deg
+    double calib_rise_max_rad{1.22};  // ~70 deg
     // The jump guard: a new frame may be at most this far from the last one,
     // judged against the headset time between them, so a short gap in the
     // stream is not mistaken for a teleport. A fast hand peaks near 2 m/s; a
@@ -149,22 +152,34 @@ inline Calibration calibrate_yaw(const tf2::Vector3 &start_xr, const tf2::Vector
     return {true, std::atan2(d.y(), d.x()), {}};
 }
 
-// The second drag, along the robot's +Y, checks the first under the
-// calibrated rotation. A horizontal mirror anywhere in the chain (the page,
-// the bridge, this file) lands it near -Y, so it is caught every session
-// rather than only by the unit tests.
-inline std::string check_left_drag(double yaw_rad, const tf2::Vector3 &start_xr,
-                                   const tf2::Vector3 &end_xr, const Config &cfg)
+// The second drag, to the robot's left and up, checks the first under the
+// calibrated rotation, every session rather than only in the unit tests. A
+// horizontal mirror anywhere in the chain (the page, the bridge, this file)
+// lands it near -Y; a vertical one (y negated, or all three axes) turns the
+// climb into a fall. A level +Y drag would pass both of those, and then
+// hand-up would drive the arm down.
+inline std::string check_left_up_drag(double yaw_rad, const tf2::Vector3 &start_xr,
+                                      const tf2::Vector3 &end_xr, const Config &cfg)
 {
     const tf2::Vector3 d = base_from_xr(yaw_rad) * (end_xr - start_xr);
-    const std::string why = drag_problem(d, cfg);
-    if (!why.empty()) {
-        return why;
+    if (!finite_vec(d)) {
+        return "the controller position is not finite";
     }
+    if (!(d.length() >= cfg.calib_min_m)) {
+        return "the drag was " + mm(d.length()) + " mm long, at least " + mm(cfg.calib_min_m) +
+               " mm is needed";
+    }
+    const double across = std::hypot(d.x(), d.y());
     const double off = wrap_pi(std::atan2(d.y(), d.x()) - M_PI_2);
     if (!(std::abs(off) <= cfg.calib_axis_tol_rad)) {
-        return "the +Y drag came out " + deg(std::abs(off)) + " deg from the robot's +Y (limit " +
+        return "the drag went " + deg(std::abs(off)) + " deg from the robot's left (limit " +
                deg(cfg.calib_axis_tol_rad) + " deg) - calibrate again";
+    }
+    const double rise = std::atan2(d.z(), across);
+    if (!(rise >= cfg.calib_rise_min_rad && rise <= cfg.calib_rise_max_rad)) {
+        return "the drag climbed " + deg(rise) + " deg, it must go up between " +
+               deg(cfg.calib_rise_min_rad) + " and " + deg(cfg.calib_rise_max_rad) +
+               " deg - calibrate again";
     }
     return {};
 }
@@ -267,7 +282,7 @@ using Veto = std::function<std::string(const tf2::Transform &)>;
 // tick() at a fixed rate with the newest frame, after its own robot-state
 // checks.
 //
-// Calibrate +X, then +Y, then READY. In READY a press of the grip engages:
+// Calibrate along +X, then left and up, then READY. In READY a press of the grip engages:
 // the anchor is the last pose this session published and the hand position
 // is stored. While held, target = anchor + scale * R * (hand - hand at
 // press), clamped. Releasing, an input fault or a new reference space holds
@@ -507,11 +522,11 @@ private:
             mode_ = Mode::kCalibrateY;
             return none({}, false);
         }
-        const std::string why = check_left_drag(yaw_, drag_start_, in.grip_xr, cfg_);
+        const std::string why = check_left_up_drag(yaw_, drag_start_, in.grip_xr, cfg_);
         if (!why.empty()) {
             restart_calibration();
             release_required_ = false;  // the grip is released now; the next press starts a drag
-            return none("+Y drag rejected: " + why, true);
+            return none("left-and-up drag rejected: " + why, true);
         }
         rot_ = base_from_xr(yaw_);
         mode_ = Mode::kReady;

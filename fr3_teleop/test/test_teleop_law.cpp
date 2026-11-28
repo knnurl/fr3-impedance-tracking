@@ -22,7 +22,7 @@
 
 using teleop_law::base_from_xr;
 using teleop_law::calibrate_yaw;
-using teleop_law::check_left_drag;
+using teleop_law::check_left_up_drag;
 using teleop_law::clamp_target;
 using teleop_law::Command;
 using teleop_law::Config;
@@ -136,12 +136,12 @@ Command walk(Session &s, Feed &f, const tf2::Vector3 &to, const tf2::Transform &
     return c;
 }
 
-// Both calibration drags, made physically along the robot's +X then +Y with
-// a headset at this yaw. Leaves the grip released at kHand.
+// Both calibration drags, made physically along the robot's +X, then to its
+// left and up, with a headset at this yaw. Leaves the grip released at kHand.
 void calibrate(Session &s, Feed &f, double yaw)
 {
     const tf2::Vector3 x_end = kHand + xr_from_base(yaw, tf2::Vector3(0.2, 0.0, 0.0));
-    const tf2::Vector3 y_end = kHand + xr_from_base(yaw, tf2::Vector3(0.0, 0.2, 0.0));
+    const tf2::Vector3 y_end = kHand + xr_from_base(yaw, tf2::Vector3(0.0, 0.2, 0.15));
     tick(s, f);
     f.grip(true);
     tick(s, f);
@@ -233,18 +233,60 @@ TEST(Calibration, NanLimitsFailClosed)
     EXPECT_FALSE(calibrate_yaw(kHand, kHand + xr_from_base(0, {0.20, 0, 0.10}), cfg).ok);
     cfg = Config{};
     cfg.calib_axis_tol_rad = NAN;
-    EXPECT_NE(check_left_drag(0.0, kHand, kHand + xr_from_base(0, {0, 0.2, 0}), cfg), "");
+    EXPECT_NE(check_left_up_drag(0.0, kHand, kHand + xr_from_base(0, {0, 0.2, 0.15}), cfg), "");
+    cfg = Config{};
+    cfg.calib_rise_min_rad = NAN;
+    EXPECT_NE(check_left_up_drag(0.0, kHand, kHand + xr_from_base(0, {0, 0.2, 0.15}), cfg), "");
 }
 
-TEST(Calibration, LeftDragCatchesAMirror)
+TEST(Calibration, LeftAndUpDragChecksBothAxes)
 {
     const Config cfg;
     const double yaw = 0.4;
-    const auto left = [&](const tf2::Vector3 &b) { return kHand + xr_from_base(yaw, b); };
-    EXPECT_EQ(check_left_drag(yaw, kHand, left({0, 0.2, 0}), cfg), "");
-    EXPECT_EQ(check_left_drag(yaw, kHand, left({0.05, 0.2, 0}), cfg), "");  // 14 deg off
-    EXPECT_NE(check_left_drag(yaw, kHand, left({0, -0.2, 0}), cfg), "");    // mirrored
-    EXPECT_NE(check_left_drag(yaw, kHand, left({0.2, 0.2, 0}), cfg), "");   // 45 deg off
+    const auto drag = [&](const tf2::Vector3 &b) { return kHand + xr_from_base(yaw, b); };
+    EXPECT_EQ(check_left_up_drag(yaw, kHand, drag({0, 0.2, 0.15}), cfg), "");     // 37 deg up
+    EXPECT_EQ(check_left_up_drag(yaw, kHand, drag({0.05, 0.2, 0.15}), cfg), "");  // 14 deg off
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0, -0.2, 0.15}), cfg), "");    // to the right
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0.2, 0.2, 0.15}), cfg), "");   // 45 deg off
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0, 0.2, 0}), cfg), "");        // level
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0, 0.2, -0.15}), cfg), "");    // down
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0, 0.04, 0.2}), cfg), "");     // 79 deg up
+    EXPECT_NE(check_left_up_drag(yaw, kHand, drag({0, 0.08, 0.06}), cfg), "");    // 100 mm
+}
+
+// The mirrors a level +Y drag let through (review LAW-6): with the XR data
+// negated in y, or in all three axes, both drags used to pass and hand-up
+// then drove the arm down. Each must now fail calibration, and an unmirrored
+// stream must pass it.
+TEST(Calibration, VerticalMirrorsFailInASession)
+{
+    const tf2::Matrix3x3 none = tf2::Matrix3x3::getIdentity();
+    const tf2::Matrix3x3 flip_y(1, 0, 0, 0, -1, 0, 0, 0, 1);
+    const tf2::Matrix3x3 flip_xyz(-1, 0, 0, 0, -1, 0, 0, 0, -1);
+    const tf2::Matrix3x3 flip_x(-1, 0, 0, 0, 1, 0, 0, 0, 1);
+    for (double yaw : {0.0, 1.0, -2.5}) {
+        for (const auto &[mirror, should_pass] :
+             {std::pair{none, true}, std::pair{flip_y, false}, std::pair{flip_xyz, false},
+              std::pair{flip_x, false}}) {
+            Feed f;
+            Session s = start(f);
+            const tf2::Vector3 x_end = kHand + mirror * xr_from_base(yaw, {0.2, 0, 0});
+            const tf2::Vector3 up_end = kHand + mirror * xr_from_base(yaw, {0, 0.2, 0.15});
+            tick(s, f);
+            f.grip(true);
+            tick(s, f);
+            walk(s, f, x_end);
+            f.grip(false);
+            tick(s, f);
+            walk(s, f, kHand);
+            f.grip(true);
+            tick(s, f);
+            walk(s, f, up_end);
+            f.grip(false);
+            tick(s, f);
+            EXPECT_EQ(s.mode() == Session::Mode::kReady, should_pass) << "yaw " << yaw;
+        }
+    }
 }
 
 // --- Clamps -----------------------------------------------------------------
@@ -344,7 +386,7 @@ TEST(Session, BadSecondDragRestartsCalibration)
     Feed f;
     Session s = start(f);
     const tf2::Vector3 x_end = kHand + xr_from_base(0, {0.2, 0, 0});
-    const tf2::Vector3 minus_y = kHand + xr_from_base(0, {0, -0.2, 0});
+    const tf2::Vector3 minus_y = kHand + xr_from_base(0, {0, -0.2, 0.15});
     tick(s, f);
     f.grip(true);
     tick(s, f);
@@ -359,7 +401,7 @@ TEST(Session, BadSecondDragRestartsCalibration)
     f.grip(false);
     const Command c = tick(s, f);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
-    EXPECT_NE(c.reason.find("+Y drag rejected"), std::string::npos);
+    EXPECT_NE(c.reason.find("left-and-up drag rejected"), std::string::npos);
 }
 
 TEST(Session, HandMotionMapsScaledIntoTheBaseFrame)

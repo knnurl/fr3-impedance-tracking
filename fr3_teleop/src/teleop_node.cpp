@@ -103,6 +103,8 @@ struct Params
     double calib_min_m{0.15};
     double calib_max_slope{0.25};
     double calib_axis_tol_rad{0.35};
+    double calib_rise_min_rad{0.35};
+    double calib_rise_max_rad{1.22};
 };
 
 const char *mode_name(Session::Mode mode)
@@ -301,6 +303,8 @@ private:
         get("teleop_calib_min_m", p.calib_min_m);
         get("teleop_calib_max_slope", p.calib_max_slope);
         get("teleop_calib_axis_tol_rad", p.calib_axis_tol_rad);
+        get("teleop_calib_rise_min_rad", p.calib_rise_min_rad);
+        get("teleop_calib_rise_max_rad", p.calib_rise_max_rad);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
         const std::pair<const char *, double> must_be_positive[] = {
@@ -348,6 +352,12 @@ private:
         }
         if (!(p.calib_axis_tol_rad > 0.0 && p.calib_axis_tol_rad <= 0.5)) {
             throw std::runtime_error("teleop_calib_axis_tol_rad must be in (0, 0.5]");
+        }
+        if (!(p.calib_rise_min_rad > 0.0 && p.calib_rise_min_rad < p.calib_rise_max_rad &&
+              p.calib_rise_max_rad < M_PI_2)) {
+            throw std::runtime_error(
+                "teleop_calib_rise_min_rad and teleop_calib_rise_max_rad must satisfy 0 < min < "
+                "max < pi/2");
         }
         if (!(p.squeeze_release > 0.0 && p.squeeze_release < p.squeeze_engage &&
               p.squeeze_engage < 1.0)) {
@@ -664,6 +674,8 @@ private:
         cfg.calib_min_m = params_.calib_min_m;
         cfg.calib_max_slope = params_.calib_max_slope;
         cfg.calib_axis_tol_rad = params_.calib_axis_tol_rad;
+        cfg.calib_rise_min_rad = params_.calib_rise_min_rad;
+        cfg.calib_rise_max_rad = params_.calib_rise_max_rad;
         const teleop_law::Input now = latest_input();
         session_.emplace(cfg, seed, now.xr_session, now.space_resets);
         last_mode_ = session_->mode();

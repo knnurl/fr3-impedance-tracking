@@ -358,7 +358,7 @@ def main():
         time.sleep(0.1)
 
     def calibrate():
-        for d in ([0.2, 0.0, 0.0], [0.0, 0.2, 0.0]):
+        for d in ([0.2, 0.0, 0.0], [0.0, 0.2, 0.15]):          # +X, then left and up
             grip(True)
             move(d, 0.6)
             grip(False)
