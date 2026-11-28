@@ -34,9 +34,21 @@ bool tracked
 float32 squeeze
 uint32 squeeze_presses
 
-float32 trigger    # 0 to 1
+# The rest of the right controller, so later features (a precision toggle,
+# speed on the thumbstick, the gripper on the trigger) need no message change.
+float32 trigger           # 0 to 1
 bool button_a
 bool button_b
+bool thumbstick_click
+float32 thumbstick_x      # -1 left to +1 right
+float32 thumbstick_y      # -1 pushed away from you (up) to +1 pulled toward you, as WebXR reports it
+
+# The same gamepad raw, in the WebXR 'xr-standard' order (buttons: trigger,
+# squeeze, touchpad, thumbstick, A, B; axes: touchpad x, y, thumbstick x, y),
+# for anything the named fields above do not cover.
+float32[] button_values
+bool[] button_pressed
+float32[] axes
 
 # Reference-space reset events (a recentre) seen since the page started. A
 # count rather than a flag, so a dropped message cannot hide one.
