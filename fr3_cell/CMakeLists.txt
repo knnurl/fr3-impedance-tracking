@@ -28,6 +28,21 @@ if(BUILD_TESTING)
     COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/sim/tracking_smoke.py"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 300)
+  # The cell viewer: the real cell_view and its page in headless Chromium,
+  # with fake cameras and a fake cell, on DDS domain 92. Needs Python
+  # Playwright and its Chromium, which are not ROS packages: without them it
+  # is left out, loudly.
+  execute_process(COMMAND "${PYTHON3}" -c "import playwright.sync_api"
+    RESULT_VARIABLE playwright_missing OUTPUT_QUIET ERROR_QUIET)
+  if(playwright_missing)
+    message(WARNING "view_smoke NOT registered: Python Playwright is missing. "
+      "pip install playwright && python3 -m playwright install chromium")
+  else()
+    ament_add_test(view_smoke
+      COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/cell/view_smoke.py"
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      TIMEOUT 240)
+  endif()
 endif()
 
 ament_package()

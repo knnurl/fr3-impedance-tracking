@@ -75,6 +75,7 @@ from tf2_ros import TransformException
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
 
+from roscam.mjpeg import FrameHub, MjpegServer
 from roscam.object_contract import ObjectContract
 from roscam.plane_normal import (disambiguate_by_normal, fuse_orientation,
                                  marker_plane_normal, range_scale, solve_square_by_depth)
@@ -199,6 +200,13 @@ class ArucoPosePublisher(Node):
         # Debug-image rate cap outside topic mode (it exists for humans;
         # full rate is pure bandwidth waste).
         self.declare_parameter('debug_max_hz', 5.0)
+        # The colour stream for people (the cell viewer): MJPEG over HTTP from
+        # this process, so no image enters the DDS graph. 0 = off. It costs
+        # nothing while nobody watches (roscam/mjpeg.py).
+        self.declare_parameter('stream_port', 0)
+        self.declare_parameter('stream_host', '127.0.0.1')
+        self.declare_parameter('stream_name', 'wrist')
+        self.declare_parameter('stream_max_hz', 15.0)
 
         self.marker_id = int(self.get_parameter('marker_id').value)
         self.marker_size = float(self.get_parameter('marker_size_m').value)
@@ -325,6 +333,8 @@ class ArucoPosePublisher(Node):
                                if self.target_id >= 0 else None)
         self.debug_pub = self.create_publisher(Image, '/aruco/debug_image', 2)
 
+        # Before any capture starts: process_frame feeds it.
+        self.stream_hub, self.stream_server = self._start_stream()
         self._capture = None
         self._capture_thread = None
         self._stop_capture = threading.Event()
@@ -365,6 +375,30 @@ class ArucoPosePublisher(Node):
         # sets it for its own): capture_exposure_us / capture_gain apply live.
         self.live_capture = self._capture
         self.add_on_set_parameters_callback(self._on_set_capture)
+
+    def _start_stream(self):
+        port = int(self.get_parameter('stream_port').value)
+        if port <= 0:
+            return None, None
+        name = str(self.get_parameter('stream_name').value)
+        hub = FrameHub(max_hz=float(self.get_parameter('stream_max_hz').value))
+        try:
+            server = MjpegServer({name: hub}, str(self.get_parameter('stream_host').value),
+                                 port).start()
+        except OSError as e:
+            # The viewer is for people; marker tracking must not die with it.
+            self.get_logger().error(f'colour stream NOT served on port {port}: {e}')
+            hub.close()
+            return None, None
+        self.get_logger().info(f'colour stream on http://127.0.0.1:{server.port}/{name}/'
+                               f'stream.mjpg (encoded only while watched)')
+        return hub, server
+
+    def destroy_node(self):
+        if self.stream_server is not None:
+            self.stream_server.stop()
+            self.stream_hub.close()
+        return super().destroy_node()
 
     def _on_set_capture(self, params):
         for prm in params:
@@ -570,6 +604,8 @@ class ArucoPosePublisher(Node):
         IPPE mirror ambiguity, and gives the out-of-plane tilt (tilt_source)
         and the distance (range_source); without it the pose is ArUco's.
         """
+        if self.stream_hub is not None:
+            self.stream_hub.offer(color_image)   # a copy, before any overlay is drawn
         if self.camera_matrix is None:
             return
         t_frame = time.perf_counter()

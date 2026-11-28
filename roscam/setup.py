@@ -30,7 +30,8 @@ setup(
     maintainer_email='k.ural1@salford.ac.uk',
     description='Vision for the FR3 cell: ArUco marker pose (cam_pub), the in-process '
                 'D405 node (vision_standalone), the depth/colour object estimator, '
-                'hand-eye calibration.',
+                'hand-eye calibration, MJPEG streams for the cell viewer (mjpeg, '
+                'zed_stream).',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={
@@ -39,6 +40,7 @@ setup(
             'handeye_calib = roscam.handeye_calib:main',
             'connector_pose = roscam.connector_pose:main',
             'vision_standalone = roscam.vision_standalone:main',
+            'zed_stream = roscam.zed_stream:main',
         ],
     },
 )

@@ -55,6 +55,10 @@ PKG = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 HANDEYE_FILE = os.path.join(PKG, 'calib', 'handeye.yaml')
 # The part the vision node reports (T_marker_object; the mesh for shadow mode).
 PART_FILE = os.path.join(PKG, 'parts', 'cube55.yaml')
+# The cameras' MJPEG ports for the cell viewer; view_cameras in fr3_params.yaml
+# names the same ones.
+WRIST_STREAM_PORT = 8091
+ZED_STREAM_PORT = 8092
 
 
 def _share_path(pkg, *rel):
@@ -147,6 +151,14 @@ def generate_launch_description():
                               description='Quest 2 TELEOP: start fr3_teleop teleop_node (idle '
                                           'until the panel\'s TELEOP) and xr_bridge; false '
                                           'starts neither, and the panel greys TELEOP out'),
+        DeclareLaunchArgument('view', default_value='true',
+                              description='the cell viewer on http://localhost:8090 (cell_view, '
+                                          'read only) and the wrist camera\'s colour stream for '
+                                          'it; false starts neither'),
+        DeclareLaunchArgument('zed', default_value='true',
+                              description='stream the stationary ZED 2i to the viewer '
+                                          '(roscam zed_stream; it retries until the camera is '
+                                          'plugged in). Needs view:=true'),
         DeclareLaunchArgument('mock', default_value='false',
                               description='true = no robot: the mock cell and the panel '
                                           'on the isolated DDS domain 88'),
@@ -166,6 +178,12 @@ def generate_launch_description():
     teleop = LaunchConfiguration('teleop')
     real_teleop = IfCondition(PythonExpression(
         ["'", mock, "' != 'true' and '", teleop, "' == 'true'"]))
+    view = LaunchConfiguration('view')
+    real_view = IfCondition(PythonExpression(
+        ["'", mock, "' != 'true' and '", view, "' == 'true'"]))
+    real_zed = IfCondition(PythonExpression(
+        ["'", mock, "' != 'true' and '", view, "' == 'true' and '",
+         LaunchConfiguration('zed'), "' == 'true'"]))
     return LaunchDescription(args + [_impedance_spawner(real),
                                      _static_tf(handeye, real),
                                      OpaqueFunction(function=_vision),
@@ -175,6 +193,9 @@ def generate_launch_description():
                                          _panel([])]),
                                      TimerAction(period=3.0, condition=real_teleop, actions=[
                                          _teleop(params_file), _bridge()]),
+                                     TimerAction(period=3.0, condition=real_view, actions=[
+                                         _view(params_file)]),
+                                     _zed(real_zed),
                                      OpaqueFunction(function=_mock_cell),
                                      TimerAction(period=2.0, condition=IfCondition(mock),
                                                  actions=[_panel(['--mock'])])])
@@ -275,6 +296,10 @@ def _vision(context):
         # Debug image is only encoded/published while something
         # subscribes - keep GUI subscriptions off the robot NIC.
         'publish_debug_image': True,
+        # The colour stream for the cell viewer, over loopback HTTP, never
+        # DDS; encoded only while someone watches. Must match view_cameras
+        # in fr3_params.yaml.
+        'stream_port': WRIST_STREAM_PORT if arg('view') == 'true' else 0,
     }
     notes = []
     if source == 'standalone':
@@ -321,6 +346,22 @@ def _tracking(params_file):
         output='screen',
         parameters=[params_file, overrides],
     )
+
+
+def _view(params_file):
+    # The cell viewer: read only (no publisher, no service), its own
+    # process, so the panel that holds STOP never draws video.
+    return ExecuteProcess(
+        cmd=['python3', '-u', os.path.join(PKG, 'cell', 'cell_view.py'),
+             '--ros-args', '--params-file', params_file],
+        name='cell_view', output='screen')
+
+
+def _zed(condition):
+    # No ROS node: it only serves MJPEG on loopback (roscam/zed_stream.py).
+    return ExecuteProcess(
+        condition=condition, name='zed_stream', output='screen',
+        cmd=['ros2', 'run', 'roscam', 'zed_stream', '--port', str(ZED_STREAM_PORT)])
 
 
 def _grip(params_file):

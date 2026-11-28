@@ -1,0 +1,76 @@
+<!doctype html>
+<!-- Copyright 2026 Kaan Ural. Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FR3 Cell View</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <h1><span class="mark" aria-hidden="true"></span>FR3 Cell View</h1>
+    <div class="mode" id="mode" data-tone="idle">
+      <span class="mode-name" id="mode-name">Connecting</span>
+      <span class="mode-text" id="mode-text"></span>
+    </div>
+    <div class="chip" id="robot-chip" data-tone="idle">
+      <span class="dot" aria-hidden="true"></span><span id="robot-text">waiting for the viewer</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="cams" id="cams" aria-label="Cameras"></section>
+
+    <aside class="rail">
+      <section class="card" aria-labelledby="arm-title">
+        <h2 id="arm-title">Arm</h2>
+        <dl class="readouts">
+          <div><dt>Position</dt><dd id="ee">-</dd></div>
+          <div><dt>Target lead</dt><dd id="lead">-</dd></div>
+          <div><dt>External force</dt><dd id="force">-</dd></div>
+          <div><dt>Gripper</dt><dd id="gripper">-</dd></div>
+        </dl>
+      </section>
+
+      <section class="card" aria-labelledby="joints-title">
+        <h2 id="joints-title">Joints <span class="hint">limits shaded</span></h2>
+        <ol class="joints" id="joints"></ol>
+      </section>
+
+      <section class="card" aria-labelledby="sessions-title">
+        <h2 id="sessions-title">Sessions</h2>
+        <ul class="sessions">
+          <li id="s-teleop" data-tone="idle"><span class="dot" aria-hidden="true"></span>
+            <span class="s-name">TELEOP</span><span class="s-state">-</span>
+            <span class="s-reason"></span><span class="s-link"></span></li>
+          <li id="s-track" data-tone="idle"><span class="dot" aria-hidden="true"></span>
+            <span class="s-name">TRACK</span><span class="s-state">-</span>
+            <span class="s-reason"></span></li>
+          <li id="s-grip" data-tone="idle"><span class="dot" aria-hidden="true"></span>
+            <span class="s-name">GRIP</span><span class="s-state">-</span>
+            <span class="s-reason"></span></li>
+        </ul>
+      </section>
+      <p class="footnote">Read only. Controls are on the panel.</p>
+    </aside>
+  </main>
+
+  <template id="cam-template">
+    <figure class="cam" data-tone="idle">
+      <div class="frame">
+        <img alt="">
+        <div class="overlay"><span class="overlay-text">Connecting</span></div>
+      </div>
+      <figcaption>
+        <span class="dot" aria-hidden="true"></span>
+        <span class="cam-label"></span>
+        <span class="cam-text"></span>
+      </figcaption>
+    </figure>
+  </template>
+
+  <script src="view.js"></script>
+</body>
+</html>

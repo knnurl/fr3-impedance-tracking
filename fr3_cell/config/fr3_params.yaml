@@ -96,6 +96,12 @@
     # false = the track_* gain profile is applied at START, as before.
     tracking_use_operator_gains: true
 
+    # cell_view (cell/cell_view.py): the cameras and the robot's state on the
+    # monitor, read only. Each camera's owner serves its MJPEG stream on
+    # loopback (the launch's WRIST_STREAM_PORT and ZED_STREAM_PORT).
+    view_host: 127.0.0.1
+    view_port: 8090
+    view_cameras: ['wrist|Wrist (D405)|http://127.0.0.1:8091/wrist', 'stationary|Cell (ZED 2i)|http://127.0.0.1:8092/stationary']
     # teleop_node (fr3_teleop). It shares the cell-wide tracking_state_topic,
     # tracking_z_floor_m and tracking_joint_lower/upper above.
     teleop_input_topic: /teleop_bridge/xr_input
