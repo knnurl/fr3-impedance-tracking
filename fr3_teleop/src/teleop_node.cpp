@@ -713,11 +713,12 @@ private:
         active_ = true;  // last: everything the tick reads is in place
         set_state(mode_name(last_mode_), "drag along the robot's +X", DiagnosticStatus::OK);
         send_feedback(TeleopFeedback::STARTED, "calibrate: drag along the robot's +X");
-        RCLCPP_INFO(get_logger(),
-                    "TELEOP: slew %.3f m/s, scale %.2f, box x [%.2f, %.2f] y [%.2f, %.2f] z "
-                    "[%.2f, %.2f] m. Calibrate: drag along the robot's +X, then to its left and up.",
-                    params_.slew_mps, params_.scale, box_x[0], box_x[1], box_y[0], box_y[1],
-                    params_.z_floor_m, box_z_max);
+        RCLCPP_INFO(
+            get_logger(),
+            "TELEOP: slew %.3f m/s, scale %.2f, box x [%.2f, %.2f] y [%.2f, %.2f] z "
+            "[%.2f, %.2f] m. Calibrate: drag along the robot's +X, then to its left and up.",
+            params_.slew_mps, params_.scale, box_x[0], box_x[1], box_y[0], box_y[1],
+            params_.z_floor_m, box_z_max);
         return {};
     }
 
