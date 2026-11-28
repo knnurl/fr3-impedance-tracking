@@ -30,7 +30,7 @@ if [ "$(basename "$(dirname "$REPO")")" != src ]; then
     exit 2
 fi
 FRANKA_WS="${FRANKA_WS:-$HOME/franka_ros2_ws}"
-PKGS=(fr3_mating_controllers fr3_tracking object_pose_cpp roscam fr3_cell)
+PKGS=(fr3_mating_controllers fr3_tracking fr3_teleop object_pose_cpp roscam fr3_cell)
 
 # shellcheck disable=SC1091
 source /opt/ros/humble/setup.bash
