@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <vector>
 
 #include "fr3_teleop/teleop_law.hpp"
@@ -327,6 +328,58 @@ TEST(Clamp, BoxAndFloorSlideTheTarget)
     expect_near(clamp_target(low + tf2::Vector3(0.0, 0.0, -0.05), low, cfg, &why),
                 tf2::Vector3(0.45, 0.0, 0.10));
     EXPECT_NE(why.find("floor"), std::string::npos);
+}
+
+TEST(Clamp, FloorAndWallTogetherNameBoth)
+{
+    Config cfg;
+    cfg.box_x_max = 0.47;
+    std::string why;
+    const tf2::Vector3 low(0.45, 0.0, 0.12);
+    expect_near(clamp_target(low + tf2::Vector3(0.04, 0.0, -0.04), low, cfg, &why),
+                tf2::Vector3(0.47, 0.0, 0.10));
+    EXPECT_NE(why.find("floor"), std::string::npos);
+    EXPECT_NE(why.find("box"), std::string::npos);
+}
+
+// The order of the two cuts, over random targets and arms: the lead bound
+// holds wherever the arm is, and the box holds whenever the arm is inside it.
+TEST(Clamp, LeadAlwaysHoldsAndTheBoxWhileTheArmIsInside)
+{
+    Config cfg;
+    cfg.box_x_min = 0.20;
+    cfg.box_x_max = 0.80;
+    cfg.box_y_min = -0.45;
+    cfg.box_y_max = 0.45;
+    cfg.box_z_max = 0.80;
+    std::mt19937 rng(20261128);
+    std::uniform_real_distribution<double> u(-0.5, 1.5);
+    auto inside = [&](const tf2::Vector3 &v) {
+        return v.x() >= cfg.box_x_min - 1e-12 && v.x() <= cfg.box_x_max + 1e-12 &&
+               v.y() >= cfg.box_y_min - 1e-12 && v.y() <= cfg.box_y_max + 1e-12 &&
+               v.z() >= cfg.z_floor_m - 1e-12 && v.z() <= cfg.box_z_max + 1e-12;
+    };
+    int arms_inside = 0;
+    double worst_lead = 0.0;
+    for (int i = 0; i < 200000; ++i) {
+        const tf2::Vector3 arm(u(rng), u(rng), u(rng));
+        // Targets near the arm as well as far, so both cuts get exercised.
+        const double reach = (i % 2) ? 0.1 : 1.0;
+        const tf2::Vector3 p = arm + tf2::Vector3(u(rng), u(rng), u(rng)) * reach;
+        const tf2::Vector3 out = clamp_target(p, arm, cfg, nullptr);
+        worst_lead = std::max(worst_lead, (out - arm).length());
+        ASSERT_LE((out - arm).length(), cfg.max_lead_m + 1e-12) << "arm outside: " << !inside(arm);
+        if (inside(arm)) {
+            ++arms_inside;
+            ASSERT_TRUE(inside(out));
+        }
+    }
+    EXPECT_GT(arms_inside, 1000);
+    EXPECT_NEAR(worst_lead, cfg.max_lead_m, 1e-9);
+    // The case that broke the other order: the arm 50 mm below the floor.
+    const tf2::Vector3 sunk(0.45, 0.0, cfg.z_floor_m - 0.05);
+    const tf2::Vector3 out = clamp_target(sunk + tf2::Vector3(0.05, 0.0, 0.0), sunk, cfg, nullptr);
+    EXPECT_LE((out - sunk).length(), cfg.max_lead_m + 1e-12);
 }
 
 // --- Lateness ---------------------------------------------------------------
@@ -807,6 +860,143 @@ TEST(Session, VetoHoldsOnceStaysEngagedAndLetsGo)
     // Backing the hand out publishes again, without a re-grab.
     const Command out = walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}), kArm, nullptr, veto);
     EXPECT_EQ(out.act, Command::Act::kPublish);
+}
+
+TEST(Session, ASecondVetoInOneEngagementHoldsAgain)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const teleop_law::Veto veto = [](const tf2::Transform &eq) {
+        return eq.getOrigin().x() > kArm.getOrigin().x() + 0.015 ? std::string("J2 at its stop")
+                                                                 : std::string();
+    };
+    for (int episode = 0; episode < 2; ++episode) {
+        Command c;
+        for (int i = 0; i < 4 && c.act != Command::Act::kHold; ++i) {
+            f.hand += xr_from_base(0, {0.02, 0, 0});
+            c = tick(s, f, kArm, veto);
+        }
+        EXPECT_EQ(c.act, Command::Act::kHold) << "episode " << episode;
+        const Command out = walk(s, f, kHand, kArm, nullptr, veto);
+        EXPECT_EQ(out.act, Command::Act::kPublish) << "episode " << episode;
+    }
+}
+
+TEST(Session, AVetoRightAfterAReGrabHolds)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    bool stop = false;
+    const teleop_law::Veto veto = [&stop](const tf2::Transform &) {
+        return stop ? std::string("J2 at its stop") : std::string();
+    };
+    stop = true;
+    f.hand += xr_from_base(0, {0.02, 0, 0});
+    EXPECT_EQ(tick(s, f, kArm, veto).act, Command::Act::kHold);
+    // Released while vetoed, and grabbed again with the joint still there:
+    // the new engagement's first target is vetoed too, and must hold.
+    f.grip(false);
+    tick(s, f, kArm, veto);
+    f.grip(true);
+    const Command c = tick(s, f, kArm, veto);
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+}
+
+// A relocalisation during a stall or an interrupt is not a jump: the clutch
+// already dropped, and the fault says what happened, not "tracking glitch".
+TEST(Session, TheFirstFrameAfterAStallOrInterruptIsNotAJump)
+{
+    for (const bool interrupted : {false, true}) {
+        Feed f;
+        Session s = start(f);
+        engaged(s, f);
+        if (interrupted) {
+            s.interrupt("robot state stale");
+        } else {
+            s.tick(f.stall(0.30), kArm);
+        }
+        f.hand += tf2::Vector3(1.5, 0.0, 0.0);  // 1.5 m in 0.3 s: a jump if judged
+        const Command c = tick(s, f, kArm, nullptr, 0.30);
+        EXPECT_EQ(c.reason.find("jumped"), std::string::npos) << c.reason;
+        EXPECT_FALSE(c.fault) << c.reason;
+    }
+}
+
+TEST(Session, TheWallHasNoDeadZone)
+{
+    Config cfg;
+    cfg.box_x_max = kArm.getOrigin().x() + 0.05;
+    Feed f;
+    Session s = start(f, cfg);
+    engaged(s, f);
+    // 300 mm of target toward a wall 50 mm away.
+    Command c = walk(s, f, f.hand + xr_from_base(0, {0.6, 0, 0}));
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_NEAR(c.eq.getOrigin().x(), cfg.box_x_max, 1e-9);
+    EXPECT_NE(c.reason.find("box"), std::string::npos);
+    // 20 mm of hand back is 10 mm of arm back, at once.
+    c = walk(s, f, f.hand + xr_from_base(0, {-0.02, 0, 0}));
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_NEAR(c.eq.getOrigin().x(), cfg.box_x_max - 0.010, 1e-9);
+    EXPECT_EQ(c.reason, "");
+}
+
+TEST(Session, HoldsKeepTheSessionOrientation)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    // The arm settles a little tilted after every move; position-only teleop
+    // must not adopt that, or it ratchets one clutch cycle at a time.
+    for (int cycle = 1; cycle <= 20; ++cycle) {
+        tf2::Quaternion tilt;
+        tilt.setRPY(0.005 * cycle, 0.0, 0.0);
+        const tf2::Transform arm(tilt * kArm.getRotation(),
+                                 kArm.getOrigin() + tf2::Vector3(0.001 * cycle, 0, 0));
+        f.grip(false);
+        const Command held = tick(s, f, arm);
+        ASSERT_EQ(held.act, Command::Act::kHold);
+        expect_near(held.eq.getOrigin(), arm.getOrigin());
+        EXPECT_NEAR(held.eq.getRotation().angleShortestPath(kArm.getRotation()), 0.0, 1e-9);
+        f.grip(true);
+        const Command again = tick(s, f, arm);
+        ASSERT_EQ(again.act, Command::Act::kPublish);
+        EXPECT_NEAR(again.eq.getRotation().angleShortestPath(kArm.getRotation()), 0.0, 1e-9);
+    }
+    // A fault hold too.
+    tf2::Quaternion tilt;
+    tilt.setRPY(0.0, 0.05, 0.0);
+    const tf2::Transform arm(tilt * kArm.getRotation(), kArm.getOrigin());
+    f.tracked = false;
+    const Command c = tick(s, f, arm);
+    ASSERT_EQ(c.act, Command::Act::kHold);
+    EXPECT_NEAR(c.eq.getRotation().angleShortestPath(kArm.getRotation()), 0.0, 1e-9);
+}
+
+// The session's own clamp order (it cuts inline, to move the anchor by the
+// box's cut). With the arm sagged below the floor, the floor lifts the
+// target, and the lead bound must still hold against where the arm is.
+TEST(Session, TheLeadBoundHoldsWithTheArmBelowTheFloor)
+{
+    const Config cfg;
+    Feed f;
+    const tf2::Transform seed(kArm.getRotation(), tf2::Vector3(0.45, 0.0, cfg.z_floor_m + 0.01));
+    Session s(cfg, seed, f.session, f.resets);
+    calibrate(s, f, 0.0);
+    f.grip(true);
+    ASSERT_EQ(tick(s, f, seed).act, Command::Act::kPublish);
+    const tf2::Transform sunk(seed.getRotation(), tf2::Vector3(0.45, 0.0, cfg.z_floor_m - 0.04));
+    // 100 mm of hand along +X and 60 mm down: 50 mm ahead and 30 mm down of
+    // target, which the floor stops at the floor.
+    const Command c = walk(s, f, f.hand + xr_from_base(0, {0.1, 0, -0.06}), sunk);
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_LE((c.eq.getOrigin() - sunk.getOrigin()).length(), cfg.max_lead_m + 1e-9);
+    EXPECT_NEAR(c.eq.getOrigin().z(), cfg.z_floor_m, 0.02);
+    EXPECT_NE(c.reason.find("floor"), std::string::npos);
+    EXPECT_NE(c.reason.find("lead"), std::string::npos);
 }
 
 // --- Feedback events ----------------------------------------------------------

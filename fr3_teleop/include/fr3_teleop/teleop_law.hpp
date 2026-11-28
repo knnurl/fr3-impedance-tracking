@@ -184,30 +184,51 @@ inline std::string check_left_up_drag(double yaw_rad, const tf2::Vector3 &start_
     return {};
 }
 
-// The target cut back to max_lead_m around the arm, then into the box. In
-// that order because projecting onto a convex box never moves a point
-// further from a point inside it, so the lead bound survives the box clamp
-// whenever the arm is inside the box (START refuses otherwise). Empty reason
-// if nothing was cut.
-inline tf2::Vector3 clamp_target(const tf2::Vector3 &p, const tf2::Vector3 &measured,
-                                 const Config &cfg, std::string *reason)
+// The target projected into the workspace box, the floor its bottom. The
+// reason names each limit that cut it; empty if none did.
+inline tf2::Vector3 box_target(const tf2::Vector3 &p, const Config &cfg, std::string *reason)
 {
-    tf2::Vector3 out = measured + clamp_norm(p - measured, cfg.max_lead_m);
+    tf2::Vector3 out(std::clamp(p.x(), cfg.box_x_min, cfg.box_x_max),
+                     std::clamp(p.y(), cfg.box_y_min, cfg.box_y_max),
+                     std::clamp(p.z(), cfg.z_floor_m, cfg.box_z_max));
     std::string why;
-    if ((out - p).length() > 1e-9) {
-        why = "lead " + mm((p - measured).length()) + " mm cut to " + mm(cfg.max_lead_m) + " mm";
+    if (p.z() < cfg.z_floor_m) {
+        why = "at the floor";
     }
-    const tf2::Vector3 lead_cut = out;
-    out.setX(std::clamp(out.x(), cfg.box_x_min, cfg.box_x_max));
-    out.setY(std::clamp(out.y(), cfg.box_y_min, cfg.box_y_max));
-    out.setZ(std::clamp(out.z(), cfg.z_floor_m, cfg.box_z_max));
-    if ((out - lead_cut).length() > 1e-9) {
-        why += std::string(why.empty() ? "" : ", ") +
-               (out.z() == cfg.z_floor_m && lead_cut.z() < cfg.z_floor_m ? "at the floor"
-                                                                         : "at the workspace box");
+    if (out.x() != p.x() || out.y() != p.y() || p.z() > cfg.box_z_max) {
+        why += std::string(why.empty() ? "" : " and ") + "at the workspace box";
     }
     if (reason) {
         *reason = why;
+    }
+    return out;
+}
+
+// The target cut back to max_lead_m around the arm, along the line to it.
+inline tf2::Vector3 lead_target(const tf2::Vector3 &p, const tf2::Vector3 &measured,
+                                const Config &cfg, std::string *reason)
+{
+    const tf2::Vector3 out = measured + clamp_norm(p - measured, cfg.max_lead_m);
+    if (reason) {
+        *reason = (out - p).length() > 1e-9 ? "lead " + mm((p - measured).length()) +
+                                                  " mm cut to " + mm(cfg.max_lead_m) + " mm"
+                                            : std::string();
+    }
+    return out;
+}
+
+// Both limits: the box first, then the lead. The lead cut comes last, so the
+// target is never more than max_lead_m from the arm, wherever the arm is.
+// The box holds too while the arm is inside it, because the lead cut moves
+// the target along the line to the arm and the box is convex; an arm outside
+// it (START refuses that) gets a target at most max_lead_m on its way in.
+inline tf2::Vector3 clamp_target(const tf2::Vector3 &p, const tf2::Vector3 &measured,
+                                 const Config &cfg, std::string *reason)
+{
+    std::string box_why, lead_why;
+    const tf2::Vector3 out = lead_target(box_target(p, cfg, &box_why), measured, cfg, &lead_why);
+    if (reason) {
+        *reason = box_why + (box_why.empty() || lead_why.empty() ? "" : ", ") + lead_why;
     }
     return out;
 }
@@ -301,8 +322,9 @@ using Veto = std::function<std::string(const tf2::Transform &)>;
 // Calibrate along +X, then left and up, then READY. In READY a press of the grip engages:
 // the anchor is the last pose this session published and the hand position
 // is stored. While held, target = anchor + scale * R * (hand - hand at
-// press), clamped. Releasing, an input fault or a new reference space holds
-// at the measured pose and drops the clutch. After any fault a press counts
+// press), boxed (the cut moves the anchor) and lead-capped. Releasing, an
+// input fault or a new reference space holds at the measured position, in
+// the session's orientation, and drops the clutch. After any fault a press counts
 // only once a release has been seen, so a burst of old poses after a stall
 // can never move the arm. A vetoed target holds once and stays engaged, so
 // the operator backs out by moving the hand back.
@@ -418,8 +440,11 @@ private:
                 break;
         }
         const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * cfg_.scale;
-        std::string cut;
-        const tf2::Vector3 p = clamp_target(want, measured_ee.getOrigin(), cfg_, &cut);
+        std::string box_why, lead_why;
+        const tf2::Vector3 boxed = box_target(want, cfg_, &box_why);
+        const tf2::Vector3 p = lead_target(boxed, measured_ee.getOrigin(), cfg_, &lead_why);
+        const std::string cut =
+            box_why + (box_why.empty() || lead_why.empty() ? "" : ", ") + lead_why;
         const tf2::Transform eq(anchor_.getRotation(), p);
         if (!finite_pose(eq)) {
             drop_clutch();
@@ -437,6 +462,10 @@ private:
         }
         vetoed_ = false;
         last_ = eq;
+        // What the box cut off leaves the mapping: hand motion back from a
+        // wall moves the arm at once, instead of first unwinding the overshoot.
+        // The lead cut stays in it, so the arm catches up with a fast hand.
+        anchor_.setOrigin(anchor_.getOrigin() + (boxed - want));
         return {Command::Act::kPublish, eq, cut, false, event};
     }
 
@@ -517,11 +546,15 @@ private:
         return {Command::Act::kNone, last_, why, fault, event};
     }
 
+    // Where the arm is, in the orientation the session commands. Taking the
+    // arm's own orientation would adopt its at-rest error at every release,
+    // and the wrist would ratchet away from START's orientation, which
+    // position-only teleop has no way to correct.
     Command hold(const tf2::Transform &measured_ee, const std::string &why, bool fault,
                  Command::Event event = Command::Event::kNone)
     {
-        last_ = measured_ee;
-        return {Command::Act::kHold, measured_ee, why, fault, event};
+        last_ = tf2::Transform(last_.getRotation(), measured_ee.getOrigin());
+        return {Command::Act::kHold, last_, why, fault, event};
     }
 
     // Out of ENGAGED, and a press counts only once a release is seen.
