@@ -206,6 +206,14 @@ Things to know:
   launches), set `teleop_allowed: false` in `fr3_cell/cell/config/settings.yaml`
   (the site lock, which the drawer cannot override), or launch with
   `teleop:=false`.
+- **The cell viewer** (`http://localhost:8090`, started by the launch with
+  `view:=true`) shows both cameras, the wrist D405 and the stationary ZED 2i,
+  large on the monitor, with the arm's position, the target's lead, the
+  external force, the gripper width, the joints against their limits and
+  which session runs (two at once turn the header red: press STOP NOW). It
+  is read only: every control stays on the panel. A camera that is missing
+  says why over its tile. `zed:=false` leaves the ZED out (for example while
+  the ACT recorder uses it).
 - **The settings drawer** has the target and safety values, the workspace
   box, the robot-state gate checkbox (ON at every launch), step sizes, TRACK
   entry and marker-loss policy, GRIP cube size and force, numeric gains

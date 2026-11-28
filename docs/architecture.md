@@ -39,7 +39,11 @@ Terminal 2 starts, from [`fr3_cell/launch/fr3_cell.launch.py`](../fr3_cell/launc
    `camera_color_optical_frame` from `fr3_cell/calib/handeye.yaml`;
 3. the vision node (`cam_pub` or `vision_standalone`, by `vision_source`);
 4. after 3 s: `tracking_node`, `grip_node` and the panel (`cell.py`), all
-   with `fr3_cell/config/fr3_params.yaml`.
+   with `fr3_cell/config/fr3_params.yaml`;
+5. with `teleop:=true` (default), `teleop_node` and `xr_bridge`;
+6. with `view:=true` (default), `cell_view` (the read-only viewer on
+   `http://localhost:8090`) and, with `zed:=true`, `zed_stream` for the ZED
+   2i; the vision node then serves its colour stream on port 8091.
 
 Nothing in terminal 2 moves the arm by itself: every motion is a panel
 button. Because the controller lives in terminal 1's controller manager, the
@@ -192,7 +196,8 @@ keep DDS away from it:
   optionally a second NIC for remote tools), never the robot's. Edit it for
   your interface names, then check it with `fr3_preflight`.
 - **No image topics.** The camera is captured in-process; only poses and a
-  throttled, subscribe-gated debug image are published
+  throttled, subscribe-gated debug image are published. The viewer's video
+  goes over loopback HTTP (MJPEG, encoded only while watched), never DDS
   ([perception.md](perception.md)).
 - **Low-rate readers.** The panel and grip node read the robot state through
   50 Hz relays, best effort, depth 1, so a slow reader cannot back-pressure
@@ -210,6 +215,7 @@ so it cannot see or command a live cell whatever the shell has sourced:
 | 86 | `fr3_teleop/test/teleop_smoke.py` (the real `teleop_node` in a fake cell, with a fake headset) |
 | 89 | `fr3_teleop/test/bridge_smoke.py` (the real `xr_bridge` fed by a scripted page, into the real `teleop_node`) |
 | 90 | `fr3_teleop/test/page_smoke.py` (the real WebXR page in headless Chromium with a fake headset, through the real `xr_bridge`) |
+| 92 | `fr3_cell/cell/view_smoke.py` (the real `cell_view` and its page in headless Chromium, with fake cameras and a fake cell) |
 
 ## Files written
 

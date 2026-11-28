@@ -37,6 +37,8 @@ a panel button is pressed. Main arguments:
 | `params_file` | `config/fr3_params.yaml` | Node parameters |
 | `handeye_xyz`, `handeye_quat` | from `calib/handeye.yaml` | Try a candidate calibration without editing the file |
 | `start_panel` | `true` | Run the panel as part of the launch |
+| `view` | `true` | The cell viewer (`cell_view`, read only, `http://localhost:8090`) and the wrist camera's MJPEG stream for it |
+| `zed` | `true` | Stream the stationary ZED 2i to the viewer (`roscam zed_stream`); needs `view:=true` |
 
 ## Contents
 
@@ -65,6 +67,9 @@ python3 -m pytest fr3_cell            # from the repo root, workspace sourced
 
 `colcon test` runs the pytest suites (panel logic and view, persistence, the
 exit handoff, grip geometry, the panel against the mock cell, the trace
-analyser, the vision tools), the tracking smoke test and the linters. No
+analyser, the vision tools, the cell viewer's logic), the tracking smoke
+test, the cell viewer's smoke test (`cell/view_smoke.py`, headless Chromium;
+needs Python Playwright, else the build warns and leaves it out) and the
+linters. No
 robot or camera is used; the tests that start ROS nodes run on their own DDS
 domains. `run_tests.sh` at the repo root builds and tests every package.

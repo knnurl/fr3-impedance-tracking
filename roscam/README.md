@@ -17,6 +17,7 @@ limitations: [docs/perception.md](../docs/perception.md).
 | `ros2 run roscam handeye_calib --ros-args -p base_frame:=fr3_link0 -p tcp_frame:=fr3_hand_tcp` | Collect hand-eye samples; `--solve <samples.yaml>` solves offline. See [docs/setup_and_calibration.md](../docs/setup_and_calibration.md). |
 | `ros2 run roscam connector_pose` | ICP refinement of a connector STL against depth, seeded by the marker. Not used by the cell launch. |
 | `python3 -m roscam.rs_capture --seconds 5 [--depth]` | Camera self-test without ROS: frame rate and jitter. |
+| `ros2 run roscam zed_stream [--port 8092 --resolution VGA --max-hz 15]` | The stationary ZED 2i's left image as MJPEG on loopback, for the cell viewer. No ROS node, no depth computation; retries until the camera is plugged in. Only one process can open the ZED (stop the ACT image recorder first). Needs the ZED SDK (`pyzed`). |
 
 On the cell, `fr3_cell.launch.py` starts the vision node with the right
 parameters (`vision_source:=realsense|standalone|topic`).
@@ -24,6 +25,13 @@ parameters (`vision_source:=realsense|standalone|topic`).
 Topics out: `/aruco/pose`, `/aruco/pose_raw`, `/aruco/target_pose_raw`,
 `/aruco/debug_image` (only while subscribed), `/object/pose`,
 `/object/pose_raw`, `/object/pose_quality`.
+
+**Streams for people, off the DDS graph** ([`mjpeg.py`](roscam/mjpeg.py)):
+with `stream_port` set, the vision node serves its colour frames as MJPEG
+on `http://127.0.0.1:<port>/wrist/stream.mjpg` (and `/stats.json`). Frames
+are copied and encoded, in a thread of their own, only while someone
+watches, at most `stream_max_hz` (15); a slow viewer skips frames. A port
+already in use is logged and marker tracking carries on without it.
 
 Main parameters: `marker_id`, `marker_size_m`, `filter_frame`, `source`,
 `range_source`, the `capture_*` settings, `object_part`, `object_source`,
