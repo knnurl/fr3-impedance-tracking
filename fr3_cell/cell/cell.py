@@ -140,7 +140,7 @@ class LiveBackend:
                 'track': (c.start_tracking,), 'release': (c.release,),
                 'recover': (c.recover,), 'reload_calib': (c.load_calib,),
                 'auto_floor': (c.auto_floor,), 'grip': (c.grip,), 'place': (c.place,),
-                'place_b': (c.place_at,)}
+                'place_b': (c.place_at,), 'teleop': (c.start_teleop,)}
         if name in ('translate', 'level', 'inplane', 'auto_converge'):
             c.run(name, c.start_align, name)
         elif name.startswith('goto:'):
@@ -151,6 +151,8 @@ class LiveBackend:
             c.run(name, *runs[name])
         elif name == 'end_track':
             c._thread('track', c.stop_tracking)       # a stop: never behind busy
+        elif name == 'end_teleop':
+            c._thread('teleop', c.stop_teleop)        # a stop: never behind busy
         elif name == 'apply_gains':
             c.run(name, c.apply_gains, dict(c.pending_gains or {}))
         elif name == 'speed':

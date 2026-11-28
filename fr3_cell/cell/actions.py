@@ -75,6 +75,7 @@ class Params:
     grip_cube_mm: float = 55.0        # drawer: the cube GRIP grips
     grip_force_n: float = 20.0        # drawer: the Hand's grasp force
     b_slot: int = 1                   # drawer: PLACE AT B's slot (docs/operator_guide.md)
+    teleop_enabled: bool = True       # drawer: TELEOP allowed (kept across launches)
     setpoint_mm: float = float(core.SETPOINT_MM_DEFAULT)
     axis: str = core.AXIS_CHOICES[0]
     over_lead: str = core.OVER_LEAD_DEFAULT
@@ -103,7 +104,11 @@ class Recorder:
               '/trajectory_execution_event', '/cell_panel/heartbeat',
               '/tf', '/tf_static', '/aruco/target_pose_raw', core.GRIP_STATUS_TOPIC,
               core.POSE_TOPIC, core.RAW_POSE_TOPIC, core.POSE_QUALITY_TOPIC,
-              '/parameter_events', '/franka_gripper/joint_states']
+              '/parameter_events', '/franka_gripper/joint_states',
+              # TELEOP: the headset as received, the link numbers, the node's
+              # word and its feedback - the demonstration record for later.
+              core.TELEOP_INPUT_TOPIC, core.TELEOP_LINK_TOPIC, core.TELEOP_STATUS_TOPIC,
+              core.TELEOP_FEEDBACK_TOPIC]
 
     def __init__(self):
         self.proc, self.t0, self.path = None, None, None
@@ -181,6 +186,9 @@ class Cell:
         self.tracking = False
         self._tracking_at = float('-inf')
         self._track_seen = None
+        self.teleoping = False
+        self._teleop_at = float('-inf')
+        self._teleop_seen = None
         self.torque_attempted_at = float('-inf')
         self.pending_gains = None    # the view's numeric fields
         self.session_gains = None    # last applied (or restored): written at activation
@@ -347,6 +355,12 @@ class Cell:
         if ts is not None:
             s.track, s.track_age = dict(ts[0]), ts[1]
         s.track_node_up = n.track_start_cli.service_is_ready()
+        tl = n.teleop_status()
+        if tl is not None:
+            s.teleop, s.teleop_age = dict(tl[0]), tl[1]
+        s.teleop_node_up = n.teleop_start_cli.service_is_ready()
+        s.teleoping = self.teleoping
+        s.teleop_enabled = p.teleop_enabled
         s.grip_node_up = n.grip_cli.service_is_ready()
         s.grip = n.grip_status() or {}
         try:
@@ -398,6 +412,7 @@ class Cell:
         """GUI thread, after each snapshot: the watchers the Tk panel ran."""
         self._drain_mode_log()
         self._follow_track_status()
+        self._follow_teleop_status()
         self._watch_driver(s)
         self._watch_impedance(s)
         self._watch_marker_loss(s)
@@ -477,14 +492,16 @@ class Cell:
         """tracking_node holds at the box itself (handed over at START).
         This only reports a TCP that got outside anyway - an overshoot, or a
         box edited mid-run, which the node takes at the next START."""
-        if not logic.tracking(s, self.st) or s.tcp is None:
+        if not (logic.tracking(s, self.st) or logic.teleoping(s, self.st)) or s.tcp is None:
             self._box_fired = False
             return
         why = logic.in_box(s.tcp, self.st)
         if why and not self._box_fired:
             self._box_fired = True
-            self.say(f'WORKSPACE: TCP {why} while tracking - tracking_node holds at the box '
-                     '(a box edit applies at the next START)')
+            who = ('tracking - tracking_node holds at the box'
+                   if logic.tracking(s, self.st) else
+                   'in TELEOP - teleop_node clamps the target to the box')
+            self.say(f'WORKSPACE: TCP {why} while {who} (a box edit applies at the next START)')
             self.trace({'rec': 'box_warn', 'why': why})
         elif not why:
             self._box_fired = False
@@ -509,6 +526,10 @@ class Cell:
                 t_ok, t_msg = self.stop_tracking()
                 ok = ok and t_ok
                 msgs.append(f'tracking: {t_msg}')
+            elif self.teleoping or self._teleop_state() in logic.TELEOP_LIVE_STATES:
+                t_ok, t_msg = self.stop_teleop()
+                ok = ok and t_ok
+                msgs.append(f'teleop: {t_msg}')
             elif ctl == 'impedance':
                 if self.floating_now():
                     f_ok, f_msg = self.n.set_params({'float_mode': False})
@@ -543,6 +564,10 @@ class Cell:
                 self.say('PAUSE while tracking: tracking_node has no pause '
                          '(TODO C3) - stopping tracking instead')
                 self._thread('pause', self.stop_tracking)
+            elif self.teleoping or self._teleop_state() in logic.TELEOP_LIVE_STATES:
+                self.say('PAUSE during TELEOP: releasing the grip already holds; PAUSE ends '
+                         'TELEOP')
+                self._thread('pause', self.stop_teleop)
             else:
                 def pin():
                     st = self.n.state()
@@ -571,6 +596,10 @@ class Cell:
         if self.tracking or self._track_state() in logic.TRACK_LIVE_STATES:
             self.say('stop after current move: ending tracking')
             self._thread('stop_after', self.stop_tracking)
+            return
+        if self.teleoping or self._teleop_state() in logic.TELEOP_LIVE_STATES:
+            self.say('stop after current move: ending TELEOP')
+            self._thread('stop_after', self.stop_teleop)
             return
         if not self.busy:
             self.say('stop after current move: nothing is running (a setpoint '
@@ -1197,6 +1226,8 @@ class Cell:
     def float_on(self):
         if self.tracking:
             return False, 'FLOAT while tracking would free the arm under it'
+        if self.teleoping:
+            return False, 'FLOAT during TELEOP would free the arm under it'
         ok, msg = self._activate(True)
         if not ok:
             return ok, msg
@@ -1229,6 +1260,8 @@ class Cell:
         p = self.params
         if self.tracking:
             return False, 'the tracking node owns the equilibrium'
+        if self.teleoping:
+            return False, 'teleop_node owns the equilibrium'
         if self.controller() != 'impedance' or self.floating_now() is not False:
             return False, 'SETPOINT needs the controller holding (HOLD first)'
         why = self.blocked()
@@ -1264,6 +1297,8 @@ class Cell:
     def hold_here(self):
         if self.tracking:
             return False, 'the tracking node owns the equilibrium'
+        if self.teleoping:
+            return False, 'teleop_node owns the equilibrium'
         if self.controller() != 'impedance' or self.floating_now() is not False:
             return False, 'nothing to re-seed: the controller is not holding'
         st = self.n.state()
@@ -1314,6 +1349,8 @@ class Cell:
         why = self.blocked()
         if why is not None:
             return False, why
+        if self.teleoping:
+            return False, 'end TELEOP first - TRACK and TELEOP both drive the equilibrium'
         if self.controller() != 'impedance' or self.floating_now() is not False:
             return False, 'TRACK needs the controller holding - HOLD first'
         e = {'err_mm': None, 'tilt_deg': None}
@@ -1373,6 +1410,83 @@ class Cell:
                        if p.inplane_target is None else '.') if p.track_blind else ''))
         return True, msg
 
+    # ------------------------------------------------------------ teleop
+
+    def _teleop_state(self):
+        got = self.n.teleop_status()
+        if got is None or got[1] > core.TRACK_STATUS_STALE_S:
+            return None
+        return got[0].get('state')
+
+    def _set_teleoping(self, on):
+        self.teleoping = on
+        self.setpoint = None
+        self._teleop_at = time.monotonic()
+
+    def _follow_teleop_status(self):
+        """teleop_node's latched status is the truth about TELEOP, as for TRACK."""
+        got = self.n.teleop_status()
+        if got is None or got[1] > core.TRACK_STATUS_STALE_S:
+            return
+        f, age = got
+        key = (f.get('state'), f.get('reason'))
+        if key != self._teleop_seen:
+            self._teleop_seen = key
+            self.trace({'rec': 'teleop_status', **f})
+        live = f.get('state') in logic.TELEOP_LIVE_STATES
+        if (live != self.teleoping and not self.busy
+                and time.monotonic() - age > self._teleop_at):
+            if live:
+                self.floating = False
+                self.say(f'{core.TELEOP_NODE} is already in TELEOP - adopted')
+            else:
+                self.say(f'{core.TELEOP_NODE} ended TELEOP: '
+                         f'{f.get("reason") or f.get("message")}')
+            self._set_teleoping(live)
+
+    def start_teleop(self):
+        """TELEOP: teleop_node drives the equilibrium from the Quest's right
+        controller. Entered only from HOLD; the node calibrates first and moves
+        nothing until the grip is squeezed."""
+        if not self.st.teleop_allowed:
+            return False, 'TELEOP is disabled for this cell (config/settings.yaml)'
+        if not self.params.teleop_enabled:
+            return False, 'TELEOP is blocked in the settings drawer'
+        why = self.blocked()
+        if why is not None:
+            return False, why
+        if self.tracking:
+            return False, 'end TRACK first - TRACK and TELEOP both drive the equilibrium'
+        if self.controller() != 'impedance' or self.floating_now() is not False:
+            return False, 'TELEOP needs the controller holding - HOLD first'
+        box = {'teleop_box_x_m': list(self.st.box_x), 'teleop_box_y_m': list(self.st.box_y),
+               'teleop_box_z_max_m': float(self.st.box_z_max)}
+        ok, msg = self.n.set_teleop_params(box)
+        self.trace({'rec': 'teleop_box', 'ok': ok, 'msg': msg, **box})
+        if not ok:
+            return False, f'could not hand the box to {core.TELEOP_NODE} ({msg})'
+        self.open_trace()
+        ok, msg = self.n.call_trigger(self.n.teleop_start_cli, core.TELEOP_CALL_TIMEOUT_S,
+                                      core.TELEOP_NODE)
+        self.trace({'rec': 'teleop_start', 'ok': ok, 'msg': msg})
+        if not ok:
+            return False, f'TELEOP NOT started: {msg}'
+        self._set_teleoping(True)
+        self.n.refresh_now()
+        self.say(f'TELEOP: {msg}. Then squeeze the grip to drive, release it to hold. '
+                 'STOP NOW or END TELEOP ends it.')
+        return True, msg
+
+    def stop_teleop(self):
+        ok, msg = self.n.call_trigger(self.n.teleop_stop_cli, core.TELEOP_CALL_TIMEOUT_S,
+                                      core.TELEOP_NODE)
+        self.trace({'rec': 'teleop_stop', 'ok': ok, 'msg': msg})
+        if ok:
+            self._set_teleoping(False)
+        self.n.refresh_now()                      # the node put its snapshot back
+        self.say(f'TELEOP: {msg}')
+        return ok, msg
+
     def grip(self):
         """GRIP: grip_node reads the cube from the marker, opens, glides above
         it, descends, grasps and lifts - on the impedance controller, with the
@@ -1384,6 +1498,8 @@ class Cell:
             return False, why
         if self.tracking:
             return False, 'end TRACK first - GRIP and TRACK both drive the equilibrium'
+        if self.teleoping:
+            return False, 'end TELEOP first - GRIP and TELEOP both drive the equilibrium'
         # grip_node moves the equilibrium: a later SETPOINT +/- must re-anchor
         # at the arm, not step from wherever the panel last put it.
         self.setpoint = None
@@ -1418,6 +1534,8 @@ class Cell:
             return False, why
         if self.tracking:
             return False, 'end TRACK first - PLACE AT B and TRACK both drive the equilibrium'
+        if self.teleoping:
+            return False, 'end TELEOP first - PLACE AT B and TELEOP both drive the equilibrium'
         slot = int(self.params.b_slot)
         ok, msg = self.n.set_grip_params({'grip_target_slot': float(slot), **self._grip_box()})
         if not ok:

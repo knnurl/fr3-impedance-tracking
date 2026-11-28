@@ -11,6 +11,7 @@
 
   <exec_depend>fr3_mating_controllers</exec_depend>
   <exec_depend>fr3_tracking</exec_depend>
+  <exec_depend>fr3_teleop</exec_depend>
   <exec_depend>roscam</exec_depend>
   <exec_depend>object_pose_cpp</exec_depend>
   <exec_depend>franka_msgs</exec_depend>

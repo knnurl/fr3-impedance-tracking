@@ -63,6 +63,7 @@ from core import (COLLISION_TORQUE_NM, COLLISION_WRENCH, CONTACT_TORQUE_NM,
                   TRACK_START_SRV, TRACK_STATUS_TOPIC, TRACK_STOP_SRV, q2R,
                   GRIP_SRV, PLACE_SRV, PLACE_AT_SRV, GRIP_STOP_SRV, GRIP_PARAMS_SRV,
                   GRIP_STATUS_TOPIC, VISION_PARAMS_SRV,
+                  TELEOP_START_SRV, TELEOP_STOP_SRV, TELEOP_PARAMS_SRV, TELEOP_STATUS_TOPIC,
                   run_resumable)
 
 from state_relay import start_throttle, stop_throttle   # noqa: E402
@@ -246,6 +247,16 @@ class CellNodeBase(Node):
         self._track_status = None  # (fields, monotonic stamp)
         self.create_subscription(
             DiagnosticStatus, TRACK_STATUS_TOPIC, self._track_status_cb,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        # teleop_node: the same surface as tracking_node's.
+        self.teleop_start_cli = self.create_client(Trigger, TELEOP_START_SRV)
+        self.teleop_stop_cli = self.create_client(Trigger, TELEOP_STOP_SRV)
+        self.teleop_params_cli = self.create_client(SetParametersAtomically,
+                                                    TELEOP_PARAMS_SRV)
+        self._teleop_status = None  # (fields, monotonic stamp)
+        self.create_subscription(
+            DiagnosticStatus, TELEOP_STATUS_TOPIC, self._teleop_status_cb,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
@@ -657,6 +668,32 @@ class CellNodeBase(Node):
         f.update((kv.key, kv.value) for kv in m.values)
         with self._lock:
             self._track_status = (f, time.monotonic())
+
+    def _teleop_status_cb(self, m):
+        lvl = m.level
+        lvl = lvl[0] if isinstance(lvl, (bytes, bytearray)) else int(lvl)
+        f = {'level': lvl, 'message': m.message}
+        f.update((kv.key, kv.value) for kv in m.values)
+        with self._lock:
+            self._teleop_status = (f, time.monotonic())
+
+    def teleop_status(self):
+        """(fields, age_s) of teleop_node's latest status, or None."""
+        with self._lock:
+            s = self._teleop_status
+        return None if s is None else (s[0], time.monotonic() - s[1])
+
+    def set_teleop_params(self, values, timeout_s=5.0):
+        """The drawer's box for TELEOP, all or none, before every START."""
+        if not self.teleop_params_cli.service_is_ready():
+            return False, 'teleop_node is not running'
+        req = SetParametersAtomically.Request()
+        req.parameters = [_param_msg(k, v) for k, v in values.items()]
+        fut = self.teleop_params_cli.call_async(req)
+        if not self._wait(fut, timeout_s) or fut.result() is None:
+            return False, f'no answer from {self.teleop_params_cli.srv_name}'
+        r = fut.result().result
+        return bool(r.successful), ('applied' if r.successful else r.reason or 'refused')
 
     def _grip_status_cb(self, m):
         f = {'message': m.message}

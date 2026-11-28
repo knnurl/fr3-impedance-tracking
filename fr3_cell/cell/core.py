@@ -173,6 +173,20 @@ OVER_LEAD_DEFAULT = 'hold'
 # The node's own word on tracking: latched (transient_local), ~5 Hz and on
 # every state change. Older than this, the node is silent - maybe gone.
 TRACK_STATUS_TOPIC = f'/{TRACKING_NODE}/status'
+# Quest 2 teleoperation (fr3_teleop). teleop_node streams the equilibrium
+# from the headset only between ~/start_teleop and ~/stop_teleop, so like
+# TRACK it is still behind an operator button. Its START makes the same kind
+# of round trips as tracking_node's (list_controllers, float_mode, the gains,
+# the slew) plus a 1 s settle; TRACK's bound fits it.
+TELEOP_NODE = 'teleop_node'
+TELEOP_START_SRV = f'/{TELEOP_NODE}/start_teleop'
+TELEOP_STOP_SRV = f'/{TELEOP_NODE}/stop_teleop'
+TELEOP_PARAMS_SRV = f'/{TELEOP_NODE}/set_parameters_atomically'
+TELEOP_STATUS_TOPIC = f'/{TELEOP_NODE}/status'
+TELEOP_FEEDBACK_TOPIC = f'/{TELEOP_NODE}/feedback'
+TELEOP_INPUT_TOPIC = '/teleop_bridge/xr_input'
+TELEOP_LINK_TOPIC = '/teleop_bridge/link'
+TELEOP_CALL_TIMEOUT_S = TRACK_CALL_TIMEOUT_S
 # grip_node (cell/grip_node.py): GRIP and PLACE block until the sequence ends
 # (open, approach, descend at 15 mm/s, grasp, lift: well under a minute);
 # STOP answers at once. Status latched like the tracking node's.

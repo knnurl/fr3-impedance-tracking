@@ -67,3 +67,6 @@ box_z_max: 0.80             # PLACEHOLDER
 
 # --- saved poses -------------------------------------------------------------
 pose_confirm_mm: 50.0       # a saved-pose move longer than this needs a confirm click
+
+# --- TELEOP (fr3_teleop) --------------------------------------------------
+teleop_allowed: true        # false = TELEOP blocked on this cell; the drawer cannot override it

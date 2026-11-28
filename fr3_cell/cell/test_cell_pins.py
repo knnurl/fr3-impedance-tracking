@@ -291,7 +291,7 @@ def test_goal_parameters_are_typed_as_the_yaml_declares_them():
     whole atomic set, so START refuses on the day."""
     node = _TrackNode()
     cell = types.SimpleNamespace(n=node, st=ST, params=actions.Params(), trace=lambda r: None,
-                                 floating=False)
+                                 floating=False, teleoping=False)
     for name in ('blocked', 'controller', 'floating_now'):
         setattr(cell, name, types.MethodType(getattr(actions.Cell, name), cell))
     ok, _msg = actions.Cell.start_tracking(cell)
@@ -464,3 +464,13 @@ def test_the_controllers_joint_wall_uses_the_limits_track_and_grip_use():
     assert 0.0 < ctrl['joint_wall_margin_rad'] <= shipped['tracking_joint_margin_rad']
     assert 0.0 < ctrl['joint_speed_frac'] < 1.0 and len(ctrl['joint_brake_d']) == 7
     assert len(ctrl['joint_wall_k']) == 7 and len(ctrl['joint_wall_d']) == 7
+
+
+def test_teleop_states_are_the_nodes():
+    """The panel's TELEOP states are exactly what teleop_node reports."""
+    src = (SRC / 'fr3_teleop' / 'src' / 'teleop_node.cpp').read_text()
+    body = src[src.index('const char *mode_name'):src.index('class TeleopNode')]
+    modes = set(re.findall(r'return "(\w+)";', body))
+    assert modes <= set(L.TELEOP_LIVE_STATES), modes
+    assert {'starting', 'stopping'} <= set(L.TELEOP_LIVE_STATES)
+    assert set(L.TELEOP_PROMPTS) == set(L.TELEOP_LIVE_STATES)

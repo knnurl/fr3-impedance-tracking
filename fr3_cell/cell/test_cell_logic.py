@@ -508,3 +508,87 @@ def test_the_quality_keys_go_stale_with_the_vision_node():
     n._quality_at -= core.QUALITY_STALE_S + 0.1              # the vision node went quiet
     assert ros_node.CellNode.veto(n) == (None, None)
     assert ros_node.CellNode.depth_agree(n) is None
+
+
+# ---------------------------------------------------------------- TELEOP
+
+def teleop(state='ready', **kw):
+    base = dict(teleoping=True, teleop_age=0.1, teleop_node_up=True,
+                teleop={'state': state, 'level': 0, 'reason': '', 'lead_mm': '3.0'})
+    base.update(kw)
+    return torque(**base)
+
+
+def holding_for_teleop(**kw):
+    base = dict(teleop_node_up=True, teleop_age=0.1, teleop={'state': 'idle', 'level': 0})
+    base.update(kw)
+    return torque(**base)
+
+
+def test_teleop_only_from_hold():
+    assert L.enable(holding_for_teleop(), ST)['teleop'].ok
+    s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})
+    assert 'impedance controller is not active' in L.enable(s, ST)['teleop'].why
+    s = holding_for_teleop(floating=True)
+    assert 'HOLD' in L.enable(s, ST)['teleop'].why
+
+
+def test_teleop_can_be_blocked_twice():
+    s = holding_for_teleop(teleop_enabled=False)
+    assert 'blocked in the settings drawer' in L.enable(s, ST)['teleop'].why
+    locked = dataclasses.replace(ST, teleop_allowed=False)
+    why = L.enable(holding_for_teleop(), locked)['teleop'].why
+    assert 'disabled for this cell' in why
+
+
+def test_teleop_needs_its_node_and_the_arm_in_the_box():
+    s = holding_for_teleop(teleop_node_up=False)
+    assert 'teleop_node is not running' in L.enable(s, ST)['teleop'].why
+    s = holding_for_teleop(tcp=(0.95, 0.0, 0.30))
+    assert 'outside the workspace box' in L.enable(s, ST)['teleop'].why
+
+
+def test_teleop_refused_while_track_or_grip_runs():
+    s = tracking(teleop_node_up=True)
+    assert not L.enable(s, ST)['teleop'].ok
+    s = holding_for_teleop(grip={'state': 'busy'})
+    assert 'grip_node' in L.enable(s, ST)['teleop'].why
+
+
+def test_nothing_else_writes_the_equilibrium_or_gains_during_teleop():
+    en = L.enable(teleop(), ST)
+    assert en['teleop'].ok                                  # END TELEOP
+    for name in ('track', 'grip', 'setpoint_plus', 'hold_here', 'float', 'hold',
+                 'preset', 'apply_gains', 'speed'):
+        assert not en[name].ok, name
+    assert 'TELEOP' in en['track'].why or 'teleop_node' in en['track'].why
+    for name in ('stop_now', 'pause', 'stop_after', 'release'):
+        assert en[name].ok, name
+
+
+def test_teleop_fault_is_the_banner_and_the_prompt_follows_the_state():
+    s = teleop('ready', teleop={'state': 'ready', 'level': 1,
+                                'reason': 'headset input stale'})
+    b = L.banner(s, ST)
+    assert b.key == 'teleop' and 'headset input stale' in b.detail
+    assert 'release the grip' in b.detail
+    s = teleop('calibrate_y')
+    assert L.banner(s, ST).key == 'ready'
+    assert 'left and up' in L.banner(s, ST).detail
+    assert 'squeeze the grip' in L.ready_detail(teleop('ready'), ST)
+
+
+def test_teleop_needs_no_vision():
+    s = teleop('engaged', marker_age=None, marker=None)
+    assert L.banner(s, ST).key == 'ready'
+
+
+def test_teleop_silent_node_is_a_mismatch():
+    s = teleop(teleop_age=5.0)
+    b = L.banner(s, ST)
+    assert b.key == 'controller' and 'teleop_node' in b.detail
+
+
+def test_teleop_chip():
+    con = L.chips(teleop('engaged'), ST)[3]
+    assert con.value == 'impedance · teleop'

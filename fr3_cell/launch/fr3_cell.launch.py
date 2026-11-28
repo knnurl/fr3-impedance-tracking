@@ -45,7 +45,7 @@ from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess, LogInfo,
                             OpaqueFunction, TimerAction)
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 # The fr3_cell package directory: the source checkout under a symlink install
@@ -143,6 +143,10 @@ def generate_launch_description():
         DeclareLaunchArgument('start_panel', default_value='true',
                               description='run the cell panel (fr3_cell/cell/cell.py) '
                                           'as part of this launch'),
+        DeclareLaunchArgument('teleop', default_value='true',
+                              description='Quest 2 TELEOP: start fr3_teleop teleop_node (idle '
+                                          'until the panel\'s TELEOP) and xr_bridge; false '
+                                          'starts neither, and the panel greys TELEOP out'),
         DeclareLaunchArgument('mock', default_value='false',
                               description='true = no robot: the mock cell and the panel '
                                           'on the isolated DDS domain 88'),
@@ -159,6 +163,9 @@ def generate_launch_description():
     ]
 
     real = UnlessCondition(mock)
+    teleop = LaunchConfiguration('teleop')
+    real_teleop = IfCondition(PythonExpression(
+        ["'", mock, "' != 'true' and '", teleop, "' == 'true'"]))
     return LaunchDescription(args + [_impedance_spawner(real),
                                      _static_tf(handeye, real),
                                      OpaqueFunction(function=_vision),
@@ -166,7 +173,9 @@ def generate_launch_description():
                                          _tracking(params_file),
                                          _grip(params_file),
                                          _panel([])]),
-                                     _mock_cell(IfCondition(mock)),
+                                     TimerAction(period=3.0, condition=real_teleop, actions=[
+                                         _teleop(params_file), _bridge()]),
+                                     OpaqueFunction(function=_mock_cell),
                                      TimerAction(period=2.0, condition=IfCondition(mock),
                                                  actions=[_panel(['--mock'])])])
 
@@ -323,9 +332,27 @@ def _grip(params_file):
         name='grip_node', output='screen')
 
 
-def _mock_cell(condition):
-    return ExecuteProcess(cmd=['python3', '-u', os.path.join(PKG, 'cell', 'mock_cell.py')],
-                          name='mock_cell', output='screen', condition=condition)
+def _teleop(params_file):
+    # Idle until the panel's TELEOP calls ~/start_teleop.
+    return Node(package='fr3_teleop', executable='teleop_node', output='screen',
+                parameters=[params_file])
+
+
+def _bridge():
+    # Serves the page and takes the headset's frames, on localhost only; over
+    # USB, fr3_teleop's quest_usb.sh maps the headset's ports to it.
+    return Node(package='fr3_teleop', executable='xr_bridge', output='screen')
+
+
+def _mock_cell(context):
+    if LaunchConfiguration('mock').perform(context) != 'true':
+        return []
+    # The mock starts the real teleop_node and xr_bridge itself, so they
+    # inherit its isolated DDS domain.
+    teleop = LaunchConfiguration('teleop').perform(context) == 'true'
+    return [ExecuteProcess(cmd=['python3', '-u', os.path.join(PKG, 'cell', 'mock_cell.py')]
+                           + (['--teleop', '--bridge'] if teleop else []),
+                           name='mock_cell', output='screen')]
 
 
 def _panel(extra):

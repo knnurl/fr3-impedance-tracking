@@ -34,6 +34,20 @@ Fixed thresholds are in `config/settings.yaml` (PLACEHOLDER = a first guess,
 still to tune), the gain presets in `config/gain_presets.yaml`
 ([docs/controller.md](../../docs/controller.md#gain-presets)).
 
+## TELEOP
+
+Quest 2 teleoperation through [fr3_teleop](../../fr3_teleop/README.md):
+the TELEOP button starts `teleop_node`, which drives the equilibrium from
+the headset's right controller while the grip is held. Like TRACK it is
+entered only from HOLD, and nothing else writes the equilibrium or the gains
+while it runs. The caption beside the button and the READY banner give the
+next step (calibrate along +X, then left and up; then squeeze to drive).
+Three ways to block it: the drawer's **TELEOP allowed** (kept across
+launches), `teleop_allowed: false` in `config/settings.yaml` (a site lock
+the drawer cannot override), or `fr3_cell teleop:=false` (no node at all).
+`fr3_cell mock:=true` starts the real `teleop_node` and `xr_bridge` against
+the mock, so the Quest can drive the fake arm.
+
 ## GRIP and PLACE
 
 `grip_node.py`, started by the cell launch, runs each sequence on the

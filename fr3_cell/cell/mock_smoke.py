@@ -18,7 +18,8 @@
     python3 fr3_cell/cell/mock_smoke.py      # test_cell_integration.py runs it
 
 The real V2Node and Cell (no window) drive mock_cell.py through ALIGN,
-PRE-FLIGHT, HOLD, SETPOINT, gains, speed, TRACK, marker loss, STOP NOW,
+PRE-FLIGHT, HOLD, SETPOINT, gains, speed, TRACK, TELEOP (the real
+teleop_node, fed by a fake headset here), marker loss, STOP NOW,
 RELEASE, a reflex and its recovery, a driver restart, the recorder and a
 saved pose - checking the decisions (logic.py) at each step, as the window
 would see them. Node-level plumbing is invisible to the unit tests; this is
@@ -31,6 +32,7 @@ temp directory, never the repo. Exit code 0 only if every check passes.
 import isolate
 isolate.isolate()
 
+import dataclasses  # noqa: E402
 import os  # noqa: E402
 import pathlib  # noqa: E402
 import subprocess  # noqa: E402
@@ -43,6 +45,7 @@ os.environ['FR3_LOG_DIR'] = TMP
 HERE = pathlib.Path(__file__).resolve().parent
 
 import rclpy  # noqa: E402
+from fr3_teleop.msg import XrInput  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 
 import actions  # noqa: E402
@@ -63,7 +66,7 @@ def check(name, ok, detail=''):
 
 def main():
     mock_log = open(pathlib.Path(TMP) / 'mock_cell.out', 'w')
-    mock = subprocess.Popen([sys.executable, str(HERE / 'mock_cell.py')],
+    mock = subprocess.Popen([sys.executable, str(HERE / 'mock_cell.py'), '--teleop'],
                             stdout=mock_log, stderr=subprocess.STDOUT)
     st = L.load_settings(HERE / 'config' / 'settings.yaml')
     events = []
@@ -71,6 +74,25 @@ def main():
     cell = actions.Cell(node, st, emit=lambda *e: events.append(e))
     fault = node.create_publisher(String, '/mock_cell/fault', 10)
     snap = [None]
+
+    # A fake headset: the right controller at rest, grip up, ~70 Hz.
+    xr_pub = node.create_publisher(XrInput, '/teleop_bridge/xr_input', 10)
+    headset = {'on': True, 'seq': 0}
+
+    def frame():
+        if not headset['on']:
+            return
+        headset['seq'] += 1
+        m = XrInput()
+        m.header.stamp = node.get_clock().now().to_msg()
+        m.header.frame_id = 'xr_local'
+        m.xr_session, m.seq = 7, headset['seq']
+        m.headset_time_ms = time.monotonic() * 1000.0
+        m.grip.position.x, m.grip.position.y, m.grip.position.z = 0.1, 1.2, -0.3
+        m.grip.orientation.w = 1.0
+        m.tracked, m.visibility = True, 'visible'
+        xr_pub.publish(m)
+    node.create_timer(1.0 / 70.0, frame)
 
     def tick():
         s = cell.snapshot()
@@ -236,6 +258,50 @@ def main():
         cell.params = actions.Params()
         say('clear')
         wait_for(lambda s: s.marker is not None, 3)
+
+        # ---- TELEOP: the real teleop_node, a fake headset
+        check('TELEOP available from HOLD with the node up and a headset',
+              wait_for(lambda s: L.enable(s, st)['teleop'].ok, 15), en('teleop').why)
+        cell.params = dataclasses.replace(cell.params, teleop_enabled=False)
+        check('the drawer switch blocks TELEOP',
+              wait_for(lambda s: 'blocked in the settings drawer' in L.enable(s, st)['teleop'].why,
+                       3), en('teleop').why)
+        ok, msg = cell.start_teleop()
+        check('a blocked TELEOP refuses START too', not ok and 'blocked' in msg, msg)
+        cell.params = dataclasses.replace(cell.params, teleop_enabled=True)
+        pre_teleop = node.applied_params()['setpoint_slew_mps']
+        ok, msg = run('teleop', cell.start_teleop)
+        check('TELEOP starts and asks for calibration',
+              ok and wait_for(lambda s: s.teleop.get('state') == 'calibrate_x', 5), msg)
+        check('the teleop slew is in force (0.10 m/s)',
+              wait_for(lambda s: abs(node.applied_params()['setpoint_slew_mps'] - 0.10) < 1e-9,
+                       3), str(node.applied_params()['setpoint_slew_mps']))
+        s = tick()
+        locked = [k for k in ('track', 'grip', 'setpoint_plus', 'hold_here', 'float',
+                              'apply_gains', 'preset', 'speed') if L.enable(s, st)[k].ok]
+        check('TRACK, GRIP, SETPOINT, gains and speed lock during TELEOP', not locked,
+              f'still enabled: {locked}')
+        check('the prompt says what to do', 'robot\'s +X' in L.banner(s, st).detail,
+              L.banner(s, st).detail)
+        headset['on'] = False
+        check('a stale headset is a TELEOP fault on the banner',
+              wait_for(lambda s: L.banner(s, st).key == 'teleop'
+                       and 'stale' in L.banner(s, st).detail, 3), L.banner(snap[0], st).detail)
+        headset['on'] = True
+        cell.stop_now()
+        check('STOP NOW ends TELEOP',
+              wait_for(lambda s: s.teleop.get('state') == 'idle' and not cell.teleoping, 25),
+              str(snap[0].teleop.get('state')))
+        check('and the pre-TELEOP slew is back',
+              wait_for(lambda s: abs(node.applied_params()['setpoint_slew_mps'] - pre_teleop)
+                       < 1e-9, 3), f'{node.applied_params()["setpoint_slew_mps"]} vs {pre_teleop}')
+        check('STOP NOW leaves the arm held after TELEOP', L.mode(tick()) == 'TORQUE')
+        ok, msg = run('teleop', cell.start_teleop)
+        wait_for(lambda s: s.teleop.get('state') == 'calibrate_x', 5)
+        ok, msg = cell.stop_teleop()
+        check('END TELEOP ends it',
+              ok and wait_for(lambda s: s.teleop.get('state') == 'idle' and not cell.teleoping,
+                              5), msg)
 
         # ---- RELEASE
         ok, msg = run('release', cell.release)

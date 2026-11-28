@@ -32,6 +32,11 @@ follows trajectories and the slew-limited equilibrium, nothing more.
 ISOLATED (isolate.py): always ROS_DOMAIN_ID 88 over loopback, re-execing
 itself if started anywhere else, so it cannot meet the real cell.
 
+TELEOP: --teleop starts the real fr3_teleop teleop_node as a child, and
+--bridge also its xr_bridge, both inheriting this isolated domain, so the
+panel's TELEOP drives the fake arm - from the real Quest, with --bridge
+(fr3_cell mock:=true passes both unless teleop:=false).
+
 Faults - a std_msgs/String on /mock_cell/fault (the GUI's MOCK panel sends
 these): reflex, driver_down, vision_stale, marker_lost, pose_jump, rt_dip,
 user_stop, push, moveit_down, clear.
@@ -40,8 +45,11 @@ user_stop, push, moveit_down, clear.
 import isolate
 isolate.isolate()
 
+import argparse  # noqa: E402
 import math  # noqa: E402
+import os  # noqa: E402
 import pathlib  # noqa: E402
+import subprocess  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
@@ -802,10 +810,34 @@ class MockCell:
             self.moveit_nodes = []
 
 
+def start_teleop(bridge):
+    """The real teleop_node (and xr_bridge) as children on this domain, or []
+    with the reason if fr3_teleop is not built."""
+    try:
+        from ament_index_python.packages import get_package_prefix
+        lib = os.path.join(get_package_prefix('fr3_teleop'), 'lib', 'fr3_teleop')
+    except Exception as e:                                  # noqa: BLE001
+        print(f'mock cell: no TELEOP - fr3_teleop is not built ({e})', flush=True)
+        return []
+    params = str(pathlib.Path(__file__).resolve().parent.parent / 'config' / 'fr3_params.yaml')
+    procs = [subprocess.Popen([os.path.join(lib, 'teleop_node'), '--ros-args',
+                               '--params-file', params])]
+    if bridge:
+        procs.append(subprocess.Popen([os.path.join(lib, 'xr_bridge')]))
+    print('mock cell: teleop_node' + (' and xr_bridge' if bridge else '') + ' started',
+          flush=True)
+    return procs
+
+
 def main():
     assert isolate.isolated()
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--teleop', action='store_true', help='start the real teleop_node')
+    ap.add_argument('--bridge', action='store_true', help='also start xr_bridge')
+    args = ap.parse_args()
     rclpy.init()
     cell = MockCell()
+    children = start_teleop(args.bridge) if args.teleop or args.bridge else []
     print(f'mock cell up on ROS_DOMAIN_ID {isolate.DOMAIN} (loopback only)', flush=True)
     try:
         cell.ex.spin()
@@ -815,6 +847,13 @@ def main():
         if rclpy.ok():                  # a real failure, not SIGTERM's shutdown
             raise
     finally:
+        for p in children:
+            p.terminate()
+        for p in children:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
         cell.ex.shutdown()
         rclpy.try_shutdown()
 

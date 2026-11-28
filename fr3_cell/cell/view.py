@@ -58,6 +58,7 @@ TEXT = {
     'float': 'FLOAT', 'hold': 'HOLD', 'setpoint_minus': 'SETPOINT  −',
     'setpoint_plus': 'SETPOINT  +', 'hold_here': 'hold HERE', 'track': 'TRACK',
     'track_fast': 'FAST', 'grip': 'GRIP', 'place': 'PLACE', 'place_b': 'PLACE AT B',
+    'teleop': 'TELEOP  ·  Quest 2',
     'release': 'RELEASE  →  arm controller', 'apply_gains': 'APPLY GAINS',
     'recover': 'RECOVER', 'stop_now': 'STOP NOW', 'pause': 'PAUSE',
     'stop_after': 'stop after\ncurrent move',
@@ -819,6 +820,12 @@ class MainWindow(QMainWindow):
         self.grip_state = lab('', 'caption', wrap=True)
         r.addWidget(self.grip_state, 3)
         self.tq_sec.v.addLayout(r)
+        r = QHBoxLayout()
+        r.setSpacing(8)
+        r.addWidget(self._btn('teleop', height=36), 2)
+        self.teleop_state = lab('', 'caption', wrap=True)
+        r.addWidget(self.teleop_state, 4)
+        self.tq_sec.v.addLayout(r)
 
         gh = QHBoxLayout()
         gh.addWidget(lab('GAIN PRESET  ·  soft → stiff  ·  free space only', 'section'))
@@ -968,6 +975,22 @@ class MainWindow(QMainWindow):
             g.addWidget(lab(name, 'caption'), r, 0)
             g.addWidget(w, r, 1)
 
+        g = self._group(v, 'TELEOP')
+        # A block, so it is kept across launches (persist.py), unlike the
+        # interlocks that are relaxed; the site lock in config/settings.yaml
+        # overrides it.
+        self.teleop_cb = QCheckBox('TELEOP allowed')
+        self.teleop_cb.setFocusPolicy(Qt.NoFocus)
+        self.teleop_cb.setChecked(st.teleop_allowed)
+        self.teleop_cb.setEnabled(st.teleop_allowed)
+        self.teleop_cb.setToolTip('Untick to block TELEOP on this panel; kept across launches. '
+                                  if st.teleop_allowed else
+                                  'Disabled for this cell: teleop_allowed is false in '
+                                  'fr3_cell/cell/config/settings.yaml.')
+        self.teleop_cb.toggled.connect(lambda on: self.b.set_param('teleop_enabled', bool(on)))
+        self.b.set_param('teleop_enabled', bool(st.teleop_allowed))
+        g.addWidget(self.teleop_cb, 0, 0, 1, 2)
+
         g = self._group(v, 'GAINS  (numeric - pending until APPLY)')
         self.gain_edits = {}
         for r, k in enumerate(logic.GAIN_KEYS):
@@ -1111,6 +1134,9 @@ class MainWindow(QMainWindow):
         if name == 'track' and self._last is not None and logic.tracking(self._last, self.st):
             self.b.command('end_track')
             return
+        if name == 'teleop' and self._last is not None and logic.teleoping(self._last, self.st):
+            self.b.command('end_teleop')
+            return
         if name == 'track_fast':
             self.b.command(name, not (self._last is not None and self._last.track_fast))
             return
@@ -1129,7 +1155,8 @@ class MainWindow(QMainWindow):
     def on_blocked(self, name, why):
         label = TEXT.get(name, name).splitlines()[0]
         self.log(f'{label}: not available - {why}')
-        if name in TORQUE_ENTRY + ('setpoint_minus', 'setpoint_plus', 'hold_here', 'track'):
+        if name in TORQUE_ENTRY + ('setpoint_minus', 'setpoint_plus', 'hold_here', 'track',
+                                   'teleop'):
             self.b.command('torque_attempt')
 
     def _arm_confirm(self, button, name, args, text, hold=False):
@@ -1306,6 +1333,7 @@ class MainWindow(QMainWindow):
                 'marker_loss': self.loss.currentText(), 'marker_loss_ms': self.loss_ms.value(),
                 'pose_jump_mm': self.jump.value(), 'camera': self.cam_cb.isChecked(),
                 'grip_cube_mm': self.grip_cube.value(), 'grip_force_n': self.grip_force.value(),
+                'teleop_enabled': self.teleop_cb.isChecked(),
                 **({'gains': dict(g)} if (g := self.b.session_gains()) else {})}
 
     def _restore_settings(self):
@@ -1353,6 +1381,13 @@ class MainWindow(QMainWindow):
         spin('grip_force_n', self.grip_force, 'GRIP force', ' N')
         spin('marker_loss_ms', self.loss_ms, 'marker loss after', ' ms')
         spin('pose_jump_mm', self.jump, 'pose jump alarm', ' mm')
+        if 'teleop_enabled' in vals:
+            on = vals['teleop_enabled']
+            if not isinstance(on, bool):
+                skipped.append('teleop_enabled')
+            elif on != self.teleop_cb.isChecked() and self.st.teleop_allowed:
+                self.teleop_cb.setChecked(on)
+                changed.append('TELEOP ' + ('allowed' if on else 'BLOCKED'))
         if 'floor_mm' in vals:
             f = str(vals['floor_mm']).strip()
             try:
@@ -1459,6 +1494,8 @@ class MainWindow(QMainWindow):
         ctl = logic.controller(s)
         mode_text = {'POSITION': 'POSITION   ·   arm controller',
                      'TORQUE': 'TORQUE   ·   impedance, ' + ('tracking' if trk else
+                                                             'TELEOP' if logic.teleoping(s, st)
+                                                             else
                                                              'floating' if s.floating
                                                              else 'holding'),
                      'NONE': 'NO CONTROLLER ACTIVE', 'CONFLICT': 'CONTROLLER CONFLICT',
@@ -1479,6 +1516,7 @@ class MainWindow(QMainWindow):
         self._render_speed(s, en, m)
         self._render_tspeed(s, en, trk)
         self._render_grip(s)
+        self._render_teleop(s)
         self._render_buttons(s, en, nxt, now, trk)
         self.pos_sec.set_inactive(m != 'POSITION',
                                   'impedance holds the arm - RELEASE returns here'
@@ -1513,6 +1551,8 @@ class MainWindow(QMainWindow):
             text = None
             if name == 'track' and trk:
                 text = f'END TRACK   ({KEY_HINT["track"]})'
+            elif name == 'teleop' and logic.teleoping(s, self.st):
+                text = 'END TELEOP'
             elif name == 'pause' and s.user_paused:
                 text = 'RESUME'
             elif name == 'translate':
@@ -1591,6 +1631,23 @@ class MainWindow(QMainWindow):
                      f'  ·  B at ({g.get("target_xy_mm", "?")}) mm, seen '
                      f'{s.grip_target_age:.0f} s ago')
         set_text(self.grip_state, text)
+
+    def _render_teleop(self, s):
+        if not (self.st.teleop_allowed and s.teleop_enabled):
+            text = 'blocked' + ('' if self.st.teleop_allowed else ' for this cell')
+        elif not s.teleop_node_up:
+            text = 'teleop_node not running'
+        elif logic.teleoping(s, self.st):
+            fault = logic.teleop_fault(s, self.st)
+            text = logic.teleop_prompt(s, self.st) + (f'  ·  {fault}' if fault else '')
+        else:
+            try:
+                age = float(s.teleop.get('input_age_s', 'nan'))
+            except ValueError:
+                age = float('nan')
+            text = ('no headset input - start xr_bridge and enter VR on the Quest'
+                    if not age <= 1.0 else f'headset live ({age * 1000:.0f} ms)')
+        set_text(self.teleop_state, text)
 
     def _render_tspeed(self, s, en, trk):
         pct = self.tspeed.value()

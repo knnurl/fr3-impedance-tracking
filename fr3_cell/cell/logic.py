@@ -52,13 +52,28 @@ GATE_REASONS = {0: 'robot mode OTHER', 1: 'robot IDLE - no control loop',
 NORMAL, ACTIVE, WARN, FAULT = 'normal', 'active', 'warn', 'fault'
 
 TRACK_LIVE_STATES = ('starting', 'tracking', 'holding', 'stopping')
+# teleop_node's ~/status states (teleop_node.cpp mode_name, pinned by a test).
+TELEOP_LIVE_STATES = ('starting', 'calibrate_x', 'calibrate_y', 'ready', 'engaged',
+                      'stopping')
+# What the operator does next, per state: the panel shows it, and the
+# controller's vibration (fr3_teleop/msg/TeleopFeedback.msg) confirms each step.
+TELEOP_PROMPTS = {
+    'starting': 'starting ...',
+    'calibrate_x': 'calibrate: hold the grip and drag about 20 cm along the robot\'s +X '
+                   '(away from the base), then release',
+    'calibrate_y': 'calibrate: hold the grip and drag about 20 cm to the robot\'s left '
+                   'and up, then release',
+    'ready': 'squeeze the grip to drive; release it to hold',
+    'engaged': 'driving - release the grip to hold',
+    'stopping': 'stopping ...',
+}
 
 # Every control the window has. enable() answers for each of them.
 POSITION_CONTROLS = ('translate', 'level', 'inplane', 'auto_converge')
 TORQUE_CONTROLS = ('preflight', 'float', 'hold', 'setpoint_minus',
                    'setpoint_plus', 'hold_here', 'track', 'release',
                    'apply_gains', 'preset', 'speed', 'track_speed', 'track_fast',
-                   'grip', 'place', 'place_b')
+                   'grip', 'place', 'place_b', 'teleop')
 ALWAYS = ('stop_now', 'pause', 'stop_after', 'record')
 
 
@@ -105,6 +120,8 @@ class Settings:
     box_y: tuple = (-0.45, 0.45)
     box_z_max: float = 0.80
     pose_confirm_mm: float = 50.0
+    # Site lock: false blocks TELEOP on this cell whatever the drawer says.
+    teleop_allowed: bool = True
 
 
 MARKER_LOSS_POLICIES = ('hold', 'stop', 'release')
@@ -197,6 +214,12 @@ class Snap:
     grip: dict = field(default_factory=dict)     # grip_node's status: state, step, holding
     grip_cube_mm: float = 55.0
     grip_target_age: float = None       # s since grip_node last saw target B; None = never
+    # teleop node
+    teleop_age: float = None
+    teleop: dict = field(default_factory=dict)
+    teleop_node_up: bool = False
+    teleoping: bool = False             # the GUI believes teleop_node streams
+    teleop_enabled: bool = True         # drawer: the operator's TELEOP allowed switch
 
 
 @dataclass(frozen=True)
@@ -278,11 +301,37 @@ def tracking(s, st):
     return s.tracking or track_live(s, st)
 
 
+def teleop_live(s, st):
+    """teleop_node's own word that a session runs, when fresh."""
+    return (s.teleop_age is not None and s.teleop_age <= st.track_status_stale_s
+            and s.teleop.get('state') in TELEOP_LIVE_STATES)
+
+
+def teleoping(s, st):
+    return s.teleoping or teleop_live(s, st)
+
+
+def teleop_fault(s, st):
+    """teleop_node's fault reason while a session runs (its status at WARN), or None."""
+    if not teleop_live(s, st) or s.teleop.get('level') != 1:
+        return None
+    return s.teleop.get('reason') or s.teleop.get('message') or 'fault'
+
+
+def teleop_prompt(s, st):
+    """What the operator does next in TELEOP, or '' when no session runs."""
+    if not teleop_live(s, st):
+        return ''
+    return TELEOP_PROMPTS.get(s.teleop.get('state'), s.teleop.get('state', ''))
+
+
 def lead_mm(s, st):
-    """Spring lead: the node's while it tracks, else the GUI's own setpoint."""
-    if tracking(s, st):
+    """Spring lead: the node's while it tracks or teleoperates, else the GUI's
+    own setpoint."""
+    if tracking(s, st) or teleoping(s, st):
+        src = s.track if tracking(s, st) else s.teleop
         try:
-            v = float(s.track.get('lead_mm', 'nan'))
+            v = float(src.get('lead_mm', 'nan'))
             return None if math.isnan(v) else v
         except ValueError:
             return None
@@ -351,6 +400,7 @@ def enable(s, st):
     ctl = controller(s)
     imp_on, arm_on = ctl == 'impedance', ctl == 'arm'
     trk = tracking(s, st)
+    tele = teleoping(s, st)
     rm = ROBOT_MODES.get(s.robot_mode, s.robot_mode)
     idle = (s.busy is None, f'waiting for {s.busy}')
     state = (fresh(s, st), 'no robot state - is the driver (terminal 1) up?')
@@ -396,7 +446,8 @@ def enable(s, st):
                                     if s.preflight == 'unknown' else '')),
               rt, move, (imp_loaded(s), f'{IMP} is not loaded - the panel reloads it '
                                         'within ~20 s of a driver restart'),
-              (not trk, 'tracking - end TRACK first')]
+              (not trk, 'tracking - end TRACK first'),
+              (not tele, 'TELEOP - end TELEOP first')]
     en['float'] = _first(ladder + [(not (imp_on and s.floating), 'already floating')])
     en['hold'] = _first(ladder + [(not holding(s),
                                    'already holding - hold HERE re-seeds')])
@@ -404,6 +455,7 @@ def enable(s, st):
     torque = [idle, state, err, (imp_on, 'impedance controller is not active'),
               (s.floating is False, 'floating - press HOLD first'),
               (not trk, 'the tracking node owns the equilibrium'),
+              (not tele, 'teleop_node owns the equilibrium - end TELEOP first'),
               # grip_node's own word, not only this panel's busy flag: a
               # panel restarted mid-GRIP must not start TRACK under it.
               (s.grip.get('state') != 'busy', 'grip_node is running a sequence')]
@@ -436,6 +488,19 @@ def enable(s, st):
         en['track'] = _first(torque + [
             move, (s.track_node_up, 'the tracking node is not running')] + seen)
 
+    # TELEOP: entered only from HOLD (torque), never beside TRACK or GRIP,
+    # and blockable twice: the site's lock and the operator's drawer switch.
+    if tele:
+        en['teleop'] = Enable(True, '')         # the button is END TELEOP now
+    else:
+        outside = in_box(s.tcp, st) if s.tcp is not None else None
+        en['teleop'] = _first([
+            (st.teleop_allowed, 'TELEOP is disabled for this cell (teleop_allowed in '
+                                'config/settings.yaml)'),
+            (s.teleop_enabled, 'TELEOP is blocked in the settings drawer')] + torque + [
+            move, (s.teleop_node_up, 'teleop_node is not running - launch with teleop:=true'),
+            (outside is None, f'the arm is outside the workspace box: {outside}')])
+
     # GRIP drives the equilibrium like TRACK does: never both.
     holding_cube = s.grip.get('holding') == 'true'
     grip_up = (s.grip_node_up, 'grip_node is not running - relaunch fr3_cell')
@@ -459,12 +524,15 @@ def enable(s, st):
     load = under_load(s, st)
     gains = [idle, (s.params_ok, 'controller parameters unavailable'),
              (not trk, 'the tracking node owns the gains until TRACK ends'),
+             (not tele, 'teleop_node restores the gains at STOP - change them after TELEOP'),
              (load is None, load or '')]
     en['preset'] = _first(gains)
     en['apply_gains'] = _first(gains + [(s.gains_valid, 'a gain is out of range'),
                                         (s.gains_pending, 'nothing to apply')])
     en['speed'] = _first([(not (imp_on and trk),
-                           'during TRACK the TRACK SPEED slider sets the limit')])
+                           'during TRACK the TRACK SPEED slider sets the limit'),
+                          (not (imp_on and tele),
+                           'during TELEOP its own slew is in force (teleop_setpoint_slew_mps)')])
     # Before TRACK it only stores the value; while tracking it writes live.
     en['track_speed'] = _first([(not trk or s.params_ok,
                                  'controller parameters unavailable')])
@@ -529,6 +597,10 @@ def banner(s, st):
         mismatch = 'tracking is live but the impedance controller is not active'
     elif s.tracking and not track_live(s, st):
         mismatch = 'no status from tracking_node - is it still running? end TRACK'
+    elif teleoping(s, st) and ctl != 'impedance':
+        mismatch = 'TELEOP is live but the impedance controller is not active'
+    elif s.teleoping and not teleop_live(s, st):
+        mismatch = 'no status from teleop_node - is it still running? end TELEOP'
     elif s.torque_attempted and not imp_loaded(s):
         mismatch = f'{IMP} is not loaded - the panel reloads it within ~20 s of a driver restart'
     if mismatch:
@@ -557,7 +629,9 @@ def banner(s, st):
     if s.robot_mode != MODE_MOVE and not busy_pre:
         return Banner('gate', WARN, 'ROBOT NOT IN MOVE',
                       f'robot is {ROBOT_MODES.get(s.robot_mode, s.robot_mode)}')
-    vision_needed = ctl == 'arm' or tracking(s, st) or holding(s)
+    # TELEOP needs no vision: the operator's hand drives the arm.
+    vision_needed = (ctl == 'arm' or tracking(s, st)
+                     or (holding(s) and not teleoping(s, st)))
     # depth_checked publishes nothing while GRIP holds the part: by design
     if vision_needed and not marker_fresh(s, st) and s.pose_check != 'HELD':
         src = f' ({s.pose_source})' if s.pose_source else ''
@@ -568,6 +642,11 @@ def banner(s, st):
         return Banner('vision', WARN, 'POSE STALE',
                       f'last object pose{src} {s.marker_age*1000:.0f} ms ago'
                       + (f' - {why}' if why else ''))
+    fault = teleop_fault(s, st)
+    if fault:
+        hint = ('' if s.teleop.get('state', '').startswith('calibrate')
+                else '  -  release the grip, then squeeze to drive again')
+        return Banner('teleop', WARN, 'TELEOP HOLDING', fault + hint)
     tr = s.track if track_live(s, st) else {}
     if tr.get('state') == 'holding' and tr.get('reason'):
         hint = ('  -  ALIGN closer, or set over lead to clamp'
@@ -588,6 +667,11 @@ def ready_detail(s, st):
         return f'POSITION: {what}{tail}' + ('   (stopped by operator)'
                                             if s.stopped else '')
     if ctl == 'impedance':
+        if teleoping(s, st):
+            lead = s.teleop.get('lead_mm', '')
+            tail = (f'   lead {lead} mm' if s.teleop.get('state') == 'engaged' and lead
+                    else '')
+            return f'TORQUE: TELEOP   {teleop_prompt(s, st) or "waiting for teleop_node"}{tail}'
         if tracking(s, st):
             t = s.track
 
@@ -660,7 +744,8 @@ def chips(s, st):
     elif ctl == 'arm':
         con = Chip('CONTROLLER', ARM, NORMAL)
     else:
-        sub = ('tracking' if tracking(s, st) else 'float' if s.floating
+        sub = ('tracking' if tracking(s, st) else 'teleop' if teleoping(s, st)
+               else 'float' if s.floating
                else 'hold' if s.floating is False else '?')
         con = Chip('CONTROLLER', f'impedance · {sub}', NORMAL)
     relevant = ctl == 'impedance' or s.torque_attempted

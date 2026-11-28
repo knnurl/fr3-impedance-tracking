@@ -61,6 +61,7 @@ List them all with `ros2 launch fr3_cell fr3_cell.launch.py --show-args`.
 | Argument | Default | Use |
 |---|---|---|
 | `mock` | `false` | `true`: the panel against a fake cell, no robot |
+| `teleop` | `true` | `false`: start neither `teleop_node` nor `xr_bridge`; the panel's TELEOP greys out |
 | `start_panel` | `true` | `false`: start the panel yourself |
 | `marker_id` | `0` | ArUco id of the tracked part's marker (`DICT_6X6_250`) |
 | `target_marker_id` | `1` | ArUco id of target B for PLACE AT B; `-1` turns it off |
@@ -188,6 +189,21 @@ Things to know:
   vision, at the Z floor, at the workspace box, near a joint limit, or past
   the lead cap under `hold`. It **stops by itself** on wrist buzz or when
   the impedance controller leaves ACTIVE. TRACK keeps the gains you applied.
+- **TELEOP** (Quest 2, [fr3_teleop](../fr3_teleop/README.md)) is entered
+  only from HOLD, never beside TRACK or GRIP. First connect the headset
+  (`ros2 run fr3_teleop quest_usb.sh --awake`) and enter VR on the page
+  (`http://localhost:8080`). The panel then prompts each step: drag about
+  20 cm along the robot's +X with the grip held, then about 20 cm to its
+  left and up; then squeeze the grip to drive and release it to hold. The
+  controller vibrates at each step. While TELEOP runs, the gains, the speed
+  slider and every other motion button are locked. A fault (stale, late or
+  hidden headset input, a tracking glitch, a recentre) holds the arm and
+  shows on the banner: release the grip, then squeeze again. STOP NOW,
+  PAUSE, stop-after and END TELEOP all end it, and it puts the gains back.
+  To block TELEOP, untick **TELEOP allowed** in the drawer (kept across
+  launches), set `teleop_allowed: false` in `fr3_cell/cell/config/settings.yaml`
+  (the site lock, which the drawer cannot override), or launch with
+  `teleop:=false`.
 - **The settings drawer** has the target and safety values, the workspace
   box, the robot-state gate checkbox (ON at every launch), step sizes, TRACK
   entry and marker-loss policy, GRIP cube size and force, numeric gains
