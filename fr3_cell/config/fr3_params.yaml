@@ -107,6 +107,7 @@
     teleop_hand_step_slack_m: 0.02      # m added to that, for tracking noise
     teleop_squeeze_engage: 0.6          # grip value that engages the clutch
     teleop_squeeze_release: 0.3         # and that releases it; the gap stops chatter
+    #   the page counts presses with the same two values (fr3_teleop/web/page_logic.js)
     teleop_lateness_window_s: 60.0      # s of best-path memory for the late-frame check
     teleop_box_x_m: [0.20, 0.80]        # m, base frame; the panel writes its box before every START
     teleop_box_y_m: [-0.45, 0.45]

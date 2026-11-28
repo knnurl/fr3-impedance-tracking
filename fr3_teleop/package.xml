@@ -34,6 +34,7 @@
   <test_depend>rcl_interfaces</test_depend>
   <test_depend>python3-numpy</test_depend>
   <test_depend>python3-yaml</test_depend>
+  <test_depend>nodejs</test_depend>
   <test_depend>rmw_cyclonedds_cpp</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_cmake_clang_format</test_depend>

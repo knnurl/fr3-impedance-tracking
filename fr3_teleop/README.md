@@ -3,7 +3,8 @@
 Quest 2 teleoperation on the [impedance controller](../fr3_mating_controllers/):
 the right controller's motion drives the controller's equilibrium, through a
 clutch, so the arm follows the hand while the grip is held. Work in progress:
-position only; orientation and the gripper come later.
+position only; orientation and the gripper come later. Not yet run on a
+Quest.
 
 ```
 Quest Browser page --WebSocket--> xr_bridge --XrInput--> teleop_node --equilibrium--> controller
@@ -25,6 +26,34 @@ reaches the PC through `adb reverse`, so it loads from `localhost`, which
 WebXR accepts as a secure context. `quest_usb.sh --off` undoes the port maps
 and the proximity override. `teleop_node` is started by the cell (its
 `~/start_teleop` is the panel's TELEOP button).
+
+## The page (`web/`)
+
+Plain HTML, CSS and JavaScript, served by `xr_bridge`; no build step and
+nothing fetched from the internet.
+
+- **Before VR** it shows what is wrong, first problem first (not a secure
+  page, no headset, bridge not reachable, another page took over), and the
+  steps to drive. **Enter VR** starts an immersive session on the `local`
+  space; **Enter passthrough** appears when the headset offers it.
+- **In VR** it sends one frame per XR frame: the right controller's grip pose
+  (an emulated pose goes as untracked), every button and axis, a press count
+  with the node's grip hysteresis (0.6 / 0.3), the recentre count, the
+  session's visibility and its last round trip. A frame is skipped, not
+  queued, when the socket is backed up; the bridge counts it as lost.
+  The headset shows the state as a dim colour (clear in passthrough).
+- **Feedback** plays on the right controller, a pattern per event: two
+  ticks to start the +X drag, one tick for the next drag, three rising ticks
+  when calibrated, one long buzz for a rejected drag, a light click on engage
+  and a fainter one on release, a long double buzz for a fault, a buzz for a
+  clamp, and one very long buzz when TELEOP ends. A new event cuts the
+  previous pattern short.
+- **Reconnects** by itself (250 ms, doubling to 4 s), except after another
+  page took over, which needs **Reconnect**.
+- `?ws=PORT` points it at a bridge on another WebSocket port.
+
+The rules are in `page_logic.js` (pure, tested in node); `app.js` wires them
+to the DOM, the socket and WebXR.
 
 ## `xr_bridge`
 
@@ -81,5 +110,15 @@ node with its name.
   the real `teleop_node` (DDS domain 89).
 - `test/teleop_smoke.py`: the real `teleop_node` in a fake cell with a fake
   headset (DDS domain 86).
+- `test/test_page_logic.js`: the page's pure logic, in node.
+- `test/test_page_contract.py`: frames the page builds pass the bridge's
+  parser, and the bridge's messages pass the page's.
+- `test/page_smoke.py`: the real page in headless Chromium with a fake
+  WebXR headset, through the real `xr_bridge` (DDS domain 90). `--shots DIR`
+  saves screenshots. It needs Python Playwright
+  (`pip install playwright && python3 -m playwright install chromium`);
+  without it the build warns and leaves this test out. It cannot stand in
+  for a Quest: the real gamepad mapping, vibration and frame timing wait for
+  the headset.
 
 All run in `colcon test` and `run_tests.sh`; none touches a robot.

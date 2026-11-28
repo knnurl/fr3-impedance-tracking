@@ -100,6 +100,30 @@ if(BUILD_TESTING)
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 180)
 
+  # The page's pure logic, in node (web/page_logic.js).
+  find_program(NODE NAMES node nodejs REQUIRED)
+  ament_add_test(page_logic
+    COMMAND "${NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_page_logic.js"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 60)
+  # Frames the page builds pass the bridge's parser, and the other way round.
+  ament_add_pytest_test(page_contract test/test_page_contract.py)
+
+  # The real page in headless Chromium with a fake headset, through the real
+  # xr_bridge, on DDS domain 90. Needs Python Playwright and its Chromium,
+  # which are not ROS packages: without them it is left out, loudly.
+  execute_process(COMMAND "${PYTHON3}" -c "import playwright.sync_api"
+    RESULT_VARIABLE playwright_missing OUTPUT_QUIET ERROR_QUIET)
+  if(playwright_missing)
+    message(WARNING "page_smoke NOT registered: Python Playwright is missing. "
+      "pip install playwright && python3 -m playwright install chromium")
+  else()
+    ament_add_test(page_smoke
+      COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/test/page_smoke.py"
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      TIMEOUT 180)
+  endif()
+
   # The real teleop_node in a fake cell with a fake headset, on DDS domain 86.
   ament_add_test(teleop_smoke
     COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/test/teleop_smoke.py"

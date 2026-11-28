@@ -14,8 +14,8 @@
 # limitations under the License.
 
 # Build and test this repo's packages: gtests, pytest (panel, grip, vision,
-# estimator parity, bridge protocol), the tracking, teleop and bridge smoke
-# tests and every linter. No robot or camera is touched; the tests that start
+# estimator parity, bridge protocol, page contract), the page's logic in node,
+# the tracking, teleop, bridge and page smoke tests and every linter. No robot or camera is touched; the tests that start
 # ROS nodes use their own DDS domains.
 #
 #     ./run_tests.sh                 # from anywhere inside <ws>/src/<this repo>

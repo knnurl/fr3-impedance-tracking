@@ -209,6 +209,7 @@ so it cannot see or command a live cell whatever the shell has sourced:
 | 87 | `fr3_cell/sim/tracking_smoke.py` (the real `tracking_node` in a fake cell) |
 | 86 | `fr3_teleop/test/teleop_smoke.py` (the real `teleop_node` in a fake cell, with a fake headset) |
 | 89 | `fr3_teleop/test/bridge_smoke.py` (the real `xr_bridge` fed by a scripted page, into the real `teleop_node`) |
+| 90 | `fr3_teleop/test/page_smoke.py` (the real WebXR page in headless Chromium with a fake headset, through the real `xr_bridge`) |
 
 ## Files written
 

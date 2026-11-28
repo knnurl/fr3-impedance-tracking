@@ -1,0 +1,287 @@
+/* Copyright 2026 Kaan Ural. Licensed under the Apache License, Version 2.0. */
+
+/* Read on the Quest Browser's floating panel, at arm's length, and pointed
+   at with a controller ray: large type, large targets, one colour per state. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0e1116;
+  --surface: #161b22;
+  --surface-2: #1d232c;
+  --line: #2a313c;
+  --text: #e8edf3;
+  --muted: #9aa5b4;
+  --tone-idle: #7d8794;
+  --tone-info: #5aa2ff;
+  --tone-good: #3fbf7f;
+  --tone-live: #2dd4bf;
+  --tone-warn: #f5a524;
+  --tone-bad: #f0524f;
+  --accent: #2dd4bf;
+  --accent-ink: #04201c;
+  --radius: 14px;
+  --radius-sm: 10px;
+  --space-1: 6px;
+  --space-2: 12px;
+  --space-3: 20px;
+  --space-4: 32px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 400 18px/1.45 var(--font);
+}
+
+.page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: var(--space-4) 16px var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* ── masthead ─────────────────────────────────────────────── */
+
+.masthead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.masthead h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mark {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--accent);
+  transform: rotate(45deg);
+}
+
+.where {
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.where span { font-family: var(--mono); }
+
+/* ── the status hero ──────────────────────────────────────── */
+
+.hero {
+  --tone: var(--tone-idle);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--tone);
+  border-radius: var(--radius);
+  padding: var(--space-3) var(--space-3) var(--space-3);
+  transition: border-color 200ms ease;
+}
+
+.hero-title {
+  margin: 0;
+  font-size: 30px;
+  line-height: 1.2;
+  font-weight: 700;
+  color: var(--tone);
+}
+
+.hero-detail {
+  margin: var(--space-1) 0 0;
+  color: var(--text);
+  font-size: 18px;
+  min-height: 1.45em;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.btn {
+  min-height: 60px;
+  min-width: 200px;
+  padding: 0 28px;
+  border-radius: var(--radius-sm);
+  font: 650 20px/1 var(--font);
+  cursor: pointer;
+  border: 2px solid transparent;
+}
+
+.btn:focus-visible {
+  outline: 3px solid var(--tone-info);
+  outline-offset: 3px;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
+
+.btn-secondary {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--line);
+}
+
+.btn-secondary:hover:not(:disabled) { background: var(--surface-2); }
+
+.btn:disabled {
+  background: var(--surface-2);
+  color: var(--muted);
+  border-color: transparent;
+  cursor: not-allowed;
+}
+
+.btn[hidden],
+.actions[hidden] { display: none; }
+
+/* ── the checks ───────────────────────────────────────────── */
+
+.checks {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.check {
+  --tone: var(--tone-idle);
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: var(--space-2);
+  align-items: baseline;
+  padding: 14px var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+.check:first-child { border-top: 0; }
+
+.check dt {
+  color: var(--muted);
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.check dt::before {
+  content: "";
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--tone);
+}
+
+.check dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.reason {
+  display: block;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.reason:empty { display: none; }
+
+[data-tone="info"] { --tone: var(--tone-info); }
+[data-tone="good"] { --tone: var(--tone-good); }
+[data-tone="live"] { --tone: var(--tone-live); }
+[data-tone="warn"] { --tone: var(--tone-warn); }
+[data-tone="bad"] { --tone: var(--tone-bad); }
+
+/* ── how to drive ─────────────────────────────────────────── */
+
+.howto h2 {
+  margin: var(--space-2) 0 var(--space-2);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.howto ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.howto li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 32px 1fr;
+  gap: var(--space-2);
+  align-items: baseline;
+}
+
+.howto li::before {
+  content: counter(step);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 650;
+  display: grid;
+  place-items: center;
+}
+
+.howto b { font-weight: 650; }
+
+code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  background: var(--surface-2);
+  padding: 1px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.footnote {
+  margin: var(--space-3) 0 0;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+@media (max-width: 520px) {
+  body { font-size: 17px; }
+  .page { padding-top: var(--space-3); }
+  .hero-title { font-size: 26px; }
+  .btn { width: 100%; min-width: 0; }
+  .check { grid-template-columns: 1fr; gap: 2px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero { transition: none; }
+}

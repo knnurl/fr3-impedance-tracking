@@ -1,0 +1,61 @@
+<!doctype html>
+<!-- Copyright 2026 Kaan Ural. Licensed under the Apache License, Version 2.0. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FR3 Teleop</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="masthead">
+      <h1><span class="mark" aria-hidden="true"></span>FR3 Teleop</h1>
+      <span class="where">bridge <span id="where">localhost:8765</span></span>
+    </header>
+
+    <section class="hero" id="hero" data-tone="idle" aria-live="polite">
+      <p class="hero-title" id="hero-title">Checking for VR</p>
+      <p class="hero-detail" id="hero-detail"></p>
+      <div class="actions" id="actions">
+        <button type="button" class="btn btn-primary" id="enter-vr" disabled>Enter VR</button>
+        <button type="button" class="btn btn-secondary" id="enter-ar" hidden>Enter passthrough</button>
+        <button type="button" class="btn btn-secondary" id="reconnect" hidden>Reconnect</button>
+      </div>
+    </section>
+
+    <dl class="checks">
+      <div class="check" id="row-bridge" data-tone="idle">
+        <dt>Bridge</dt><dd id="v-bridge">Connecting</dd>
+      </div>
+      <div class="check" id="row-headset" data-tone="idle">
+        <dt>Headset</dt><dd id="v-headset">Checking</dd>
+      </div>
+      <div class="check" id="row-controller" data-tone="idle">
+        <dt>Controller</dt><dd id="v-controller">Shown in VR</dd>
+      </div>
+      <div class="check" id="row-link" data-tone="idle">
+        <dt>Link</dt><dd id="v-link">Not streaming</dd>
+      </div>
+      <div class="check" id="row-feedback" data-tone="idle">
+        <dt>Last event</dt><dd><span id="v-feedback">Nothing yet</span><span class="reason" id="v-reason"></span></dd>
+      </div>
+    </dl>
+
+    <section class="howto" aria-labelledby="howto-title">
+      <h2 id="howto-title">How to drive</h2>
+      <ol>
+        <li><span>On the PC, run <code>quest_usb.sh --awake</code> and <code>xr_bridge</code>.</span></li>
+        <li><span>Enter VR, then set the headset on its stand where it can see your right hand.</span></li>
+        <li><span>Press TELEOP on the panel. <b>Two ticks:</b> drag the controller about 20&nbsp;cm along the robot's +X.</span></li>
+        <li><span><b>One tick:</b> drag about 20&nbsp;cm to the robot's left and up. <b>Three rising ticks:</b> calibrated.</span></li>
+        <li><span>Squeeze the grip to drive, release to hold. <b>A long double buzz</b> means the arm is held: release, then squeeze again.</span></li>
+      </ol>
+      <p class="footnote">Whenever this page stops sending, the arm holds by itself. STOP on the panel ends TELEOP.</p>
+    </section>
+  </main>
+  <script src="page_logic.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
