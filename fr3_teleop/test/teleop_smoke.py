@@ -210,47 +210,66 @@ class ControllerManager(Node):
 
 
 class Headset(Node):
-    """The bridge's output: the right controller at 72 Hz, stamped on arrival."""
+    """The bridge's output: the right controller at 72 Hz, stamped on arrival.
+
+    The page's side of the protocol is faked too: a random XR session id, a
+    frame counter, the headset clock, an analog grip with a press count, and
+    the session's visibility.
+    """
 
     def __init__(self):
         super().__init__('fake_headset')
         self.lock = threading.Lock()
         self.hand = HAND0.copy()
         self.squeeze = False
+        self.presses = 0
         self.tracked = True
+        self.visibility = 'visible'
+        self.session = 4242
         self.resets = 0
         self.on = False
+        self.resend = False                  # True: re-send the last frame, same seq
         self.seq = 0
+        self.last = None
         self.pub = self.create_publisher(XrInput, PARAMS['teleop_input_topic'], 10)
         self.create_timer(1.0 / 72.0, self._frame)
 
-    def _msg(self, hand, squeeze):
+    def _msg(self, hand, squeeze, sent_s=None):
         m = XrInput()
         m.header.stamp = self.get_clock().now().to_msg()
         m.header.frame_id = 'xr_local'
         self.seq += 1
+        m.xr_session = self.session
         m.seq = self.seq
-        m.headset_time_ms = time.monotonic() * 1000.0
+        m.headset_time_ms = (time.monotonic() if sent_s is None else sent_s) * 1000.0
         m.grip.position.x, m.grip.position.y, m.grip.position.z = map(float, hand)
         m.grip.orientation.w = 1.0
         m.tracked = self.tracked
-        m.squeeze = squeeze
+        m.squeeze = 1.0 if squeeze else 0.0
+        m.squeeze_presses = self.presses
         m.space_resets = self.resets
-        m.visibility = 'visible'
+        m.visibility = self.visibility
         return m
 
     def _frame(self):
         with self.lock:
             if not self.on:
                 return
-            msg = self._msg(self.hand, self.squeeze)
+            if self.resend and self.last is not None:
+                msg = self.last                    # same seq, restamped by the bridge
+                msg.header.stamp = self.get_clock().now().to_msg()
+            else:
+                msg = self._msg(self.hand, self.squeeze)
+            self.last = msg
         self.pub.publish(msg)
 
     def burst(self, path, squeeze):
-        """A backlog flushed at once after a stall, each stamped as it arrives."""
-        for hand in path:
+        """A backlog flushed at once after a stall: frames the headset sent
+        during the stall, each stamped as it arrives."""
+        now = time.monotonic()
+        for i, hand in enumerate(path):
             with self.lock:
-                msg = self._msg(hand, squeeze)
+                msg = self._msg(hand, squeeze, sent_s=now - (len(path) - i) / 72.0)
             self.pub.publish(msg)
 
 
@@ -333,6 +352,8 @@ def main():
 
     def grip(on):
         with hs.lock:
+            if on and not hs.squeeze:
+                hs.presses += 1                  # the page counts each press
             hs.squeeze = on
         time.sleep(0.1)
 
@@ -459,6 +480,47 @@ def main():
         check('short gaps under the heartbeat do not drop the clutch', mode() == 'engaged',
               str(op.state()))
 
+        # The same gaps with the hand moving at 0.6 m/s: 90 mm between two
+        # frames is a hand, judged against headset time, not a jump.
+        p0 = cell.pos()
+        mover = threading.Thread(target=move, args=([0.0, 0.30, 0.0], 0.5))
+        mover.start()
+        for _ in range(2):
+            time.sleep(0.08)
+            hs.on = False
+            time.sleep(0.15)
+            hs.on = True
+        mover.join()
+        time.sleep(0.3)
+        check('a hand moving through short gaps keeps the clutch',
+              mode() == 'engaged' and 'jumped' not in op.state()[1]
+              and cell.pos()[1] - p0[1] > 0.02,
+              f'{op.state()}, arm moved {(cell.pos()[1] - p0[1]) * 1000:.0f} mm')
+        move([0.0, -0.30, 0.0], 0.6)
+        time.sleep(1.0)
+
+        # A bridge or page that re-sends its last frame: same seq, fresh
+        # stamps. Only new frames keep the heartbeat alive.
+        hs.resend = True
+        resent = wait_for(lambda: 'stale' in op.state()[1], 1.0)
+        ok, drift = still()
+        check('a resent frame does not keep the heartbeat alive',
+              resent and mode() == 'ready' and ok, f'{op.state()}, drift {drift * 1000:.1f} mm')
+        hs.resend = False
+        grip(False)
+        grip(True)
+
+        # The session hidden behind a system menu: frames keep coming, but
+        # nobody is looking at them.
+        with hs.lock:
+            hs.visibility = 'visible-blurred'
+        hidden = wait_for(lambda: 'not showing' in op.state()[1], 1.0)
+        check('a hidden XR session holds', hidden and mode() == 'ready', str(op.state()))
+        with hs.lock:
+            hs.visibility = 'visible'
+        grip(False)
+        grip(True)
+
         # A jumped pose: tracking relocalises 300 mm in one frame.
         with hs.lock:
             hs.hand = hs.hand + XR_FROM_BASE @ np.array([0.0, 0.3, 0.0])
@@ -540,6 +602,17 @@ def main():
               op.state()[1], str(op.state()))
         grip(False)
         check('recalibration works', calibrate(), str(op.state()))
+
+        # VR left and re-entered (or the page reloaded): a new XR session
+        # with the reset count unchanged. The old yaw must not survive it.
+        grip(True)
+        with hs.lock:
+            hs.session += 1
+        renewed = wait_for(lambda: mode() == 'calibrate_x', 1.0)
+        check('a new XR session asks for calibration again',
+              renewed and 'new headset session' in op.state()[1], str(op.state()))
+        grip(False)
+        check('and calibrates again', calibrate(), str(op.state()))
 
         # The controller leaves ACTIVE: teleop ends by itself and restores.
         cell.transition_pub.publish(TransitionEvent(goal_state=State(

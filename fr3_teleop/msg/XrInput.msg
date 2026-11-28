@@ -7,7 +7,14 @@
 # frame_id: the WebXR reference space the pose is in (e.g. "xr_local").
 std_msgs/Header header
 
-# The page's frame counter. A gap is a dropped frame; a repeat is a resend.
+# Which XR session the frame comes from: a random number the page picks for
+# every new immersive session. A page reload or leaving and re-entering VR
+# gives a new 'local' reference space with its own yaw, so a change means
+# the calibration no longer holds.
+uint32 xr_session
+
+# The page's frame counter, from page load. A gap is a dropped frame; a
+# repeat is a resend and does not refresh the heartbeat.
 uint32 seq
 
 # XRFrame time on the headset (performance.now() clock, ms). Only
@@ -21,7 +28,12 @@ geometry_msgs/Pose grip
 # controller is out of the cameras' view) or has none.
 bool tracked
 
-bool squeeze       # the grip button: the clutch
+# The grip button, the clutch: its analog value (0 to 1; the node applies
+# hysteresis) and how many presses the page has counted, so a release and a
+# press inside one gap in the stream are still seen.
+float32 squeeze
+uint32 squeeze_presses
+
 float32 trigger    # 0 to 1
 bool button_a
 bool button_b

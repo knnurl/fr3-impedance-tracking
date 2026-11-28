@@ -33,6 +33,7 @@ using teleop_law::xr_axes_to_base;
 namespace {
 
 constexpr double kTol = 1e-9;
+constexpr double kFrame = 1.0 / 72.0;  // the Quest's frame period, s
 
 void expect_near(const tf2::Vector3 &a, const tf2::Vector3 &b, double tol = kTol)
 {
@@ -47,30 +48,87 @@ tf2::Vector3 xr_from_base(double yaw, const tf2::Vector3 &d_base)
     return base_from_xr(yaw).transpose() * d_base;
 }
 
-Input sample(const tf2::Vector3 &p, bool squeeze, double age_s = 0.01, uint32_t resets = 0)
-{
-    Input in;
-    in.grip_xr = p;
-    in.squeeze = squeeze;
-    in.age_s = age_s;
-    in.space_resets = resets;
-    return in;
-}
-
 const tf2::Transform kArm(tf2::Quaternion(1.0, 0.0, 0.0, 0.0), tf2::Vector3(0.45, 0.0, 0.40));
 const tf2::Vector3 kHand(0.1, 1.2, -0.3);  // somewhere in the XR space
 
-// Moves the hand from `from` to `to` in steps of at most 20 mm, as a real
-// hand does between 100 Hz ticks (the jump guard rejects teleports), and
-// returns the last tick's command. `all_none` is cleared if any tick acted.
-Command walk(Session &s, const tf2::Vector3 &from, const tf2::Vector3 &to, bool squeeze,
-             const tf2::Transform &arm = kArm, bool *all_none = nullptr,
-             const teleop_law::Veto &veto = nullptr)
+// The headset stream as the node hands it to the law: each frame gets the
+// next seq and headset time, the page counts a press whenever the grip goes
+// down, and stall() is what the node repeats while nothing new arrives.
+struct Feed
 {
+    tf2::Vector3 hand{kHand};
+    double squeeze{0.0};
+    uint32_t presses{0};
+    uint32_t seq{0};
+    uint32_t session{7};
+    uint32_t resets{0};
+    double headset_s{100.0};  // the headset's clock
+    double node_s{5000.0};    // the node's clock, unrelated
+    double late_s{0.0};       // extra delay on the link
+    bool visible{true};
+    bool tracked{true};
+    Input last;
+
+    void grip(bool on)
+    {
+        if (on && squeeze < 0.5) {
+            ++presses;
+        }
+        squeeze = on ? 1.0 : 0.0;
+    }
+
+    // A new frame, sent dt after the last one.
+    Input frame(double dt = kFrame)
+    {
+        headset_s += dt;
+        node_s += dt;
+        ++seq;
+        last.grip_xr = hand;
+        last.tracked = tracked;
+        last.visible = visible;
+        last.squeeze = squeeze;
+        last.presses = presses;
+        last.seq = seq;
+        last.headset_time_s = headset_s;
+        last.arrival_s = node_s + late_s;
+        last.age_s = 0.005;
+        last.xr_session = session;
+        last.space_resets = resets;
+        return last;
+    }
+
+    // Nothing new: the last frame again, this old.
+    Input stall(double age_s)
+    {
+        Input in = last;
+        in.age_s = age_s;
+        return in;
+    }
+};
+
+Session start(const Feed &f, const Config &cfg = Config{})
+{
+    return Session(cfg, kArm, f.session, f.resets);
+}
+
+Command tick(Session &s, Feed &f, const tf2::Transform &arm = kArm,
+             const teleop_law::Veto &veto = nullptr, double dt = kFrame)
+{
+    return s.tick(f.frame(dt), arm, veto);
+}
+
+// Moves the hand to `to` in steps of at most 20 mm, one frame each, as a
+// real hand does, and returns the last tick's command. `all_none` is cleared
+// if any tick acted.
+Command walk(Session &s, Feed &f, const tf2::Vector3 &to, const tf2::Transform &arm = kArm,
+             bool *all_none = nullptr, const teleop_law::Veto &veto = nullptr)
+{
+    const tf2::Vector3 from = f.hand;
     const int n = std::max(1, static_cast<int>(std::ceil((to - from).length() / 0.02)));
     Command c;
     for (int i = 1; i <= n; ++i) {
-        c = s.tick(sample(from + (to - from) * (static_cast<double>(i) / n), squeeze), arm, veto);
+        f.hand = from + (to - from) * (static_cast<double>(i) / n);
+        c = tick(s, f, arm, veto);
         if (all_none && c.act != Command::Act::kNone) {
             *all_none = false;
         }
@@ -80,19 +138,32 @@ Command walk(Session &s, const tf2::Vector3 &from, const tf2::Vector3 &to, bool 
 
 // Both calibration drags, made physically along the robot's +X then +Y with
 // a headset at this yaw. Leaves the grip released at kHand.
-void calibrate(Session &s, double yaw)
+void calibrate(Session &s, Feed &f, double yaw)
 {
     const tf2::Vector3 x_end = kHand + xr_from_base(yaw, tf2::Vector3(0.2, 0.0, 0.0));
     const tf2::Vector3 y_end = kHand + xr_from_base(yaw, tf2::Vector3(0.0, 0.2, 0.0));
-    s.tick(sample(kHand, false), kArm);
-    s.tick(sample(kHand, true), kArm);
-    walk(s, kHand, x_end, true);
-    s.tick(sample(x_end, false), kArm);
-    walk(s, x_end, kHand, false);
-    s.tick(sample(kHand, true), kArm);
-    walk(s, kHand, y_end, true);
-    s.tick(sample(y_end, false), kArm);
-    walk(s, y_end, kHand, false);
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);
+    walk(s, f, x_end);
+    f.grip(false);
+    tick(s, f);
+    walk(s, f, kHand);
+    f.grip(true);
+    tick(s, f);
+    walk(s, f, y_end);
+    f.grip(false);
+    tick(s, f);
+    walk(s, f, kHand);
+}
+
+// Calibrated at yaw 0 and engaged at kHand.
+void engaged(Session &s, Feed &f)
+{
+    calibrate(s, f, 0.0);
+    f.grip(true);
+    ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
+    ASSERT_EQ(s.mode(), Session::Mode::kEngaged);
 }
 
 }  // namespace
@@ -155,6 +226,16 @@ TEST(Calibration, RejectsShortSteepAndNonFiniteDrags)
     EXPECT_FALSE(calibrate_yaw(kHand, tf2::Vector3(NAN, 0, 0), cfg).ok);
 }
 
+TEST(Calibration, NanLimitsFailClosed)
+{
+    Config cfg;
+    cfg.calib_max_slope = NAN;
+    EXPECT_FALSE(calibrate_yaw(kHand, kHand + xr_from_base(0, {0.20, 0, 0.10}), cfg).ok);
+    cfg = Config{};
+    cfg.calib_axis_tol_rad = NAN;
+    EXPECT_NE(check_left_drag(0.0, kHand, kHand + xr_from_base(0, {0, 0.2, 0}), cfg), "");
+}
+
 TEST(Calibration, LeftDragCatchesAMirror)
 {
     const Config cfg;
@@ -205,45 +286,78 @@ TEST(Clamp, BoxAndFloorSlideTheTarget)
     EXPECT_NE(why.find("floor"), std::string::npos);
 }
 
+// --- Lateness ---------------------------------------------------------------
+
+TEST(Lateness, MeasuresDelayBeyondTheBestPathWithoutSyncedClocks)
+{
+    teleop_law::LatenessMeter m;
+    // Clocks 1234.5 s apart, 20 ms of true delay, then one frame 300 ms late.
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_NEAR(m.update(1234.5 + i * kFrame + 0.020, i * kFrame, 60.0), 0.0, 1e-9);
+    }
+    EXPECT_NEAR(m.update(1234.5 + 10 * kFrame + 0.320, 10 * kFrame, 60.0), 0.300, 1e-9);
+}
+
+TEST(Lateness, ForgetsTheBestPathAfterTheWindow)
+{
+    teleop_law::LatenessMeter m;
+    m.update(0.0, 0.0, 1.0);  // a best case of 0 delay, then 50 ms for 2 s
+    double late = NAN;
+    for (int i = 1; i <= 144; ++i) {
+        late = m.update(i * kFrame + 0.050, i * kFrame, 1.0);
+    }
+    EXPECT_NEAR(late, 0.0, 1e-9);
+}
+
 // --- Session ----------------------------------------------------------------
 
 TEST(Session, NothingMovesWhileCalibrating)
 {
-    Session s(Config{}, kArm, 0);
+    Feed f;
+    Session s = start(f);
     const tf2::Vector3 far = kHand + tf2::Vector3(0.5, 0.0, 0.0);
     bool all_none = true;
-    EXPECT_EQ(s.tick(sample(kHand, false), kArm).act, Command::Act::kNone);
-    EXPECT_EQ(s.tick(sample(kHand, true), kArm).act, Command::Act::kNone);
-    walk(s, kHand, far, true, kArm, &all_none);
-    EXPECT_EQ(s.tick(sample(far, false), kArm).act, Command::Act::kNone);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.grip(true);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    walk(s, f, far, kArm, &all_none);
+    f.grip(false);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
     ASSERT_EQ(s.mode(), Session::Mode::kCalibrateY);  // a real drag completed
-    EXPECT_EQ(s.tick(sample(far, true), kArm).act, Command::Act::kNone);
-    walk(s, far, kHand, true, kArm, &all_none);
+    f.grip(true);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    walk(s, f, kHand, kArm, &all_none);
     EXPECT_TRUE(all_none);
 }
 
 TEST(Session, CalibrationReachesReady)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 1.1);
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 1.1);
     EXPECT_EQ(s.mode(), Session::Mode::kReady);
     EXPECT_NEAR(s.yaw_rad(), 1.1, 1e-9);
 }
 
 TEST(Session, BadSecondDragRestartsCalibration)
 {
-    Session s(Config{}, kArm, 0);
+    Feed f;
+    Session s = start(f);
     const tf2::Vector3 x_end = kHand + xr_from_base(0, {0.2, 0, 0});
     const tf2::Vector3 minus_y = kHand + xr_from_base(0, {0, -0.2, 0});
-    s.tick(sample(kHand, false), kArm);
-    s.tick(sample(kHand, true), kArm);
-    walk(s, kHand, x_end, true);
-    s.tick(sample(x_end, false), kArm);
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);
+    walk(s, f, x_end);
+    f.grip(false);
+    tick(s, f);
     ASSERT_EQ(s.mode(), Session::Mode::kCalibrateY);
-    walk(s, x_end, kHand, false);
-    s.tick(sample(kHand, true), kArm);
-    walk(s, kHand, minus_y, true);
-    const Command c = s.tick(sample(minus_y, false), kArm);
+    walk(s, f, kHand);
+    f.grip(true);
+    tick(s, f);
+    walk(s, f, minus_y);
+    f.grip(false);
+    const Command c = tick(s, f);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
     EXPECT_NE(c.reason.find("+Y drag rejected"), std::string::npos);
 }
@@ -251,11 +365,14 @@ TEST(Session, BadSecondDragRestartsCalibration)
 TEST(Session, HandMotionMapsScaledIntoTheBaseFrame)
 {
     const double yaw = -2.0;
-    Session s(Config{}, kArm, 0);
-    calibrate(s, yaw);
-    ASSERT_EQ(s.tick(sample(kHand, true), kArm).act, Command::Act::kPublish);
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, yaw);
+    f.grip(true);
+    ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
     // 40 mm forward and 20 mm up in the room: half that at scale 0.5.
-    const Command c = s.tick(sample(kHand + xr_from_base(yaw, {0.04, 0.0, 0.02}), true), kArm);
+    f.hand += xr_from_base(yaw, {0.04, 0.0, 0.02});
+    const Command c = tick(s, f);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     expect_near(c.eq.getOrigin(), kArm.getOrigin() + tf2::Vector3(0.02, 0.0, 0.01));
     EXPECT_NEAR(c.eq.getRotation().angleShortestPath(kArm.getRotation()), 0.0, 1e-9);
@@ -263,184 +380,345 @@ TEST(Session, HandMotionMapsScaledIntoTheBaseFrame)
 
 TEST(Session, EngagingNeverJumps)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
     // The hand wandered far from where calibration ended: only motion counts.
-    const tf2::Vector3 far = kHand + tf2::Vector3(0.3, -0.2, 0.1);
-    walk(s, kHand, far, false);
-    const Command c = s.tick(sample(far, true), kArm);
+    walk(s, f, kHand + tf2::Vector3(0.3, -0.2, 0.1));
+    f.grip(true);
+    const Command c = tick(s, f);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     expect_near(c.eq.getOrigin(), kArm.getOrigin());
 }
 
 TEST(Session, ReleaseHoldsAndRegrabAnchorsThere)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    s.tick(sample(kHand + xr_from_base(0, {0.04, 0, 0}), true), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.hand += xr_from_base(0, {0.04, 0, 0});
+    tick(s, f);
     // The arm got 15 mm of the 20 mm when the operator let go.
     const tf2::Transform arm(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.015, 0, 0));
-    const Command rel = s.tick(sample(kHand + xr_from_base(0, {0.04, 0, 0}), false), arm);
+    f.grip(false);
+    const Command rel = tick(s, f, arm);
     EXPECT_EQ(rel.act, Command::Act::kHold);
+    EXPECT_FALSE(rel.fault);
     expect_near(rel.eq.getOrigin(), arm.getOrigin());
     // Re-grab with the hand back where it started: the target stays put.
-    const Command again = s.tick(sample(kHand, true), arm);
+    f.hand = kHand;
+    f.grip(true);
+    const Command again = tick(s, f, arm);
     ASSERT_EQ(again.act, Command::Act::kPublish);
     expect_near(again.eq.getOrigin(), arm.getOrigin());
 }
 
 TEST(Session, StaleInputHoldsAndDropsTheClutch)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    const Command c = s.tick(sample(kHand, true, 0.30), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const Command c = s.tick(f.stall(0.30), kArm);
     EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
     EXPECT_EQ(s.mode(), Session::Mode::kReady);
     EXPECT_NE(c.reason.find("stale"), std::string::npos);
     // Further stale ticks publish nothing: the hold went out once.
-    EXPECT_EQ(s.tick(sample(kHand, true, 0.5), kArm).act, Command::Act::kNone);
+    EXPECT_EQ(s.tick(f.stall(0.5), kArm).act, Command::Act::kNone);
 }
 
 TEST(Session, BurstAfterAStallCannotMoveTheArm)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    s.tick(sample(kHand, true, 0.30), kArm);  // stall
-    // The backlog arrives fresh-stamped, grip still held, hand far away.
-    for (double dx : {0.05, 0.10, 0.15}) {
-        const Command c = s.tick(sample(kHand + tf2::Vector3(dx, 0, 0), true), kArm);
-        EXPECT_EQ(c.act, Command::Act::kNone);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    s.tick(f.stall(0.30), kArm);
+    // The backlog arrives, grip still held, the hand far away.
+    f.hand += tf2::Vector3(0.05, 0, 0);
+    EXPECT_EQ(tick(s, f, kArm, nullptr, 0.30).act, Command::Act::kNone);
+    for (int i = 0; i < 2; ++i) {
+        f.hand += tf2::Vector3(0.05, 0, 0);
+        EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
     }
     // Only release then press engages again, and without a jump.
-    const tf2::Vector3 there = kHand + tf2::Vector3(0.15, 0, 0);
-    EXPECT_EQ(s.tick(sample(there, false), kArm).act, Command::Act::kNone);
-    const Command c = s.tick(sample(there, true), kArm);
+    f.grip(false);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.grip(true);
+    const Command c = tick(s, f);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     expect_near(c.eq.getOrigin(), kArm.getOrigin());
 }
 
+TEST(Session, ReleasedBeforeAStallPressedDuringItDoesNotEngage)
+{
+    // The case the release rule exists for: the grip was up before the
+    // stall, went down during it, and the backlog arrives pressed.
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    s.tick(f.stall(0.30), kArm);
+    f.grip(true);
+    f.hand += tf2::Vector3(0.05, 0, 0);
+    EXPECT_EQ(tick(s, f, kArm, nullptr, 0.30).act, Command::Act::kNone);
+    f.hand += tf2::Vector3(0.05, 0, 0);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+    f.grip(false);
+    tick(s, f);
+    f.grip(true);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
 TEST(Session, TrackingJumpHoldsAndDropsTheClutch)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    // A fast but real hand: 30 mm per tick keeps publishing.
-    tf2::Vector3 hand = kHand;
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    // A fast but real hand: 30 mm per frame (2.2 m/s) keeps publishing.
     for (int i = 0; i < 2; ++i) {
-        hand += xr_from_base(0, {0.03, 0, 0});
-        ASSERT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kPublish);
+        f.hand += xr_from_base(0, {0.03, 0, 0});
+        ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
     }
-    // A relocalisation teleports the controller 200 mm.
-    hand += xr_from_base(0, {0.0, 0.2, 0});
-    const Command c = s.tick(sample(hand, true), kArm);
+    // A relocalisation teleports the controller 200 mm in one frame.
+    f.hand += xr_from_base(0, {0.0, 0.2, 0});
+    const Command c = tick(s, f);
     EXPECT_EQ(c.act, Command::Act::kHold);
     EXPECT_NE(c.reason.find("jumped"), std::string::npos);
     EXPECT_EQ(s.mode(), Session::Mode::kReady);
     // Steady at the new place: one fault, no re-engage while still held.
-    EXPECT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kNone);
-    EXPECT_EQ(s.tick(sample(hand, false), kArm).act, Command::Act::kNone);
-    EXPECT_EQ(s.tick(sample(hand, true), kArm).act, Command::Act::kPublish);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.grip(false);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.grip(true);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
+TEST(Session, FastHandThroughAShortGapKeepsTheClutch)
+{
+    // 0.6 m/s with a 150 ms gap: 90 mm between frames is a hand, not a jump.
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const tf2::Vector3 step = xr_from_base(0, {0.6 * kFrame, 0, 0});
+    for (int i = 0; i < 5; ++i) {
+        f.hand += step;
+        ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
+    }
+    f.hand += xr_from_base(0, {0.6 * 0.15, 0, 0});
+    const Command c = tick(s, f, kArm, nullptr, 0.15);
+    EXPECT_EQ(c.act, Command::Act::kPublish) << c.reason;
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
 }
 
 TEST(Session, JumpDuringCalibrationAbortsTheDrag)
 {
-    Session s(Config{}, kArm, 0);
-    s.tick(sample(kHand, false), kArm);
-    s.tick(sample(kHand, true), kArm);
-    // The drag "ends" 200 mm away in one tick: not a drag, a glitch.
-    s.tick(sample(kHand + xr_from_base(0, {0.2, 0, 0}), true), kArm);
-    s.tick(sample(kHand + xr_from_base(0, {0.2, 0, 0}), false), kArm);
+    Feed f;
+    Session s = start(f);
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);
+    // The drag "ends" 200 mm away in one frame: not a drag, a glitch.
+    f.hand += xr_from_base(0, {0.2, 0, 0});
+    tick(s, f);
+    f.grip(false);
+    tick(s, f);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
 }
 
 TEST(Session, NoInputYetIsStale)
 {
-    Session s(Config{}, kArm, 0);
+    Feed f;
+    Session s = start(f);
     const Command c = s.tick(Input{}, kArm);
     EXPECT_EQ(c.act, Command::Act::kNone);
     EXPECT_EQ(c.reason, "no headset input yet");
 }
 
-TEST(Session, NonFinitePositionIsStale)
+TEST(Session, NonFinitePositionIsAFault)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    EXPECT_EQ(s.tick(sample(tf2::Vector3(NAN, 0, 0), true), kArm).act, Command::Act::kHold);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.hand = tf2::Vector3(NAN, 0, 0);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kHold);
+}
+
+TEST(Session, NonFiniteMeasuredPoseInterrupts)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const tf2::Transform bad(kArm.getRotation(), tf2::Vector3(NAN, 0, 0));
+    const Command c = tick(s, f, bad);
+    EXPECT_EQ(c.act, Command::Act::kNone);  // never a hold at a NaN pose
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+}
+
+TEST(Session, HiddenSessionHolds)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.visible = false;
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("not showing"), std::string::npos);
+}
+
+TEST(Session, LateFramesAreStaleThoughTheyKeepComing)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.late_s = 0.10;  // jitter well under the heartbeat drives on
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+    f.late_s = 0.30;  // a backlog: every frame arrives 300 ms after the best path
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_NE(c.reason.find("late"), std::string::npos);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+}
+
+TEST(Session, ResentFrameCarriesNoMotion)
+{
+    // The node repeats the last frame between headset frames: same seq, so
+    // no new jump judgement and no new lateness sample.
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.hand += xr_from_base(0, {0.02, 0, 0});
+    const Command a = tick(s, f);
+    const Command b = s.tick(f.stall(0.01), kArm);
+    ASSERT_EQ(b.act, Command::Act::kPublish);
+    expect_near(b.eq.getOrigin(), a.eq.getOrigin());
+}
+
+TEST(Session, GripHysteresisStopsChatter)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.squeeze = 0.45;  // between the thresholds: still held
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+    f.squeeze = 0.2;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kHold);
+    f.squeeze = 0.45;  // rising, not yet a press
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.squeeze = 0.7;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
+TEST(Session, ReclutchHiddenInAGapIsCaughtByThePressCount)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.hand += xr_from_base(0, {0.04, 0, 0});
+    const Command moved = tick(s, f);  // target +20 mm
+    // Inside one gap the operator released, brought the hand back and pressed
+    // again. The node only sees "held" before and after, and the hand back.
+    f.hand = kHand;
+    ++f.presses;
+    const Command c = tick(s, f, kArm, nullptr, 0.1);
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    expect_near(c.eq.getOrigin(), moved.eq.getOrigin());  // not driven back
+    f.hand += xr_from_base(0, {0.04, 0, 0});
+    expect_near(tick(s, f).eq.getOrigin(), moved.eq.getOrigin() + tf2::Vector3(0.02, 0, 0));
 }
 
 TEST(Session, RecentreHoldsAndRecalibrates)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true, 0.01, 0), kArm);
-    ASSERT_EQ(s.mode(), Session::Mode::kEngaged);
-    const Command c = s.tick(sample(kHand, true, 0.01, 1), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.resets = 1;
+    const Command c = tick(s, f);
     EXPECT_EQ(c.act, Command::Act::kHold);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
     // A grip held through the recentre does not start a drag: releasing it
     // after a valid-looking +X motion must not complete one.
-    const tf2::Vector3 fwd = kHand + tf2::Vector3(0, 0, -0.2);
-    for (int i = 1; i <= 10; ++i) {
-        s.tick(sample(kHand + (fwd - kHand) * (i / 10.0), true, 0.01, 1), kArm);
-    }
-    s.tick(sample(fwd, false, 0.01, 1), kArm);
+    walk(s, f, kHand + tf2::Vector3(0, 0, -0.2));
+    f.grip(false);
+    tick(s, f);
+    EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
+}
+
+TEST(Session, RecentreIsNotFollowedByAJumpFault)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.resets = 1;
+    f.hand += tf2::Vector3(0.3, 0, 0);  // the new origin moved every position
+    EXPECT_NE(tick(s, f).reason.find("recentred"), std::string::npos);
+    const Command next = tick(s, f);
+    EXPECT_EQ(next.reason, "");
+    EXPECT_FALSE(next.fault);
+}
+
+TEST(Session, NewXrSessionRecalibrates)
+{
+    // A page reload or a VR re-entry: a new local space, the reset count
+    // unchanged. The old yaw must not survive it.
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.session = 8;
+    const Command c = tick(s, f, kArm, nullptr, 3.0);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_NE(c.reason.find("new headset session"), std::string::npos);
+    EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
+}
+
+TEST(Session, FrameCounterGoingBackwardsRecalibrates)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.seq = 3;
+    tick(s, f);
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateX);
 }
 
 TEST(Session, FastHandIsClampedToTheLeadCap)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
     // The hand sweeps 1 m while the arm has not moved yet.
     const tf2::Vector3 end = kHand + xr_from_base(0, {1.0, 0, 0});
-    const Command c = walk(s, kHand, end, true);
+    const Command c = walk(s, f, end);
     ASSERT_EQ(c.act, Command::Act::kPublish);
     EXPECT_NEAR((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.060, 1e-9);
     // The anchor is untouched: once the arm catches up, the target is where
     // the hand says (0.5 m at scale 0.5), not where the clamp left it.
     const tf2::Transform caught(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.48, 0, 0));
-    const Command later = s.tick(sample(end, true), caught);
+    const Command later = tick(s, f, caught);
     expect_near(later.eq.getOrigin(), kArm.getOrigin() + tf2::Vector3(0.5, 0, 0));
 }
 
 TEST(Session, UntrackedControllerHoldsAsAFault)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    Input lost = sample(kHand, true);
-    lost.tracked = false;
-    const Command c = s.tick(lost, kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.tracked = false;
+    const Command c = tick(s, f);
     EXPECT_EQ(c.act, Command::Act::kHold);
     EXPECT_TRUE(c.fault);
     EXPECT_NE(c.reason.find("not tracked"), std::string::npos);
     EXPECT_EQ(s.mode(), Session::Mode::kReady);
 }
 
-TEST(Session, ReleaseIsNotAFaultButStaleIs)
-{
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    const Command rel = s.tick(sample(kHand, false), kArm);
-    EXPECT_EQ(rel.act, Command::Act::kHold);
-    EXPECT_FALSE(rel.fault);
-    s.tick(sample(kHand, true), kArm);
-    EXPECT_TRUE(s.tick(sample(kHand, true, 0.3), kArm).fault);
-}
-
 TEST(Session, InterruptDropsTheClutchAndKeepsTheTargetAsAnchor)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
-    const tf2::Vector3 there = kHand + xr_from_base(0, {0.04, 0, 0});
-    const Command moved = s.tick(sample(there, true), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.hand += xr_from_base(0, {0.04, 0, 0});
+    const Command moved = tick(s, f);
     ASSERT_EQ(moved.act, Command::Act::kPublish);
     // The robot state went stale: nothing can be published.
     const Command c = s.interrupt("robot state stale");
@@ -448,29 +726,30 @@ TEST(Session, InterruptDropsTheClutchAndKeepsTheTargetAsAnchor)
     EXPECT_TRUE(c.fault);
     EXPECT_EQ(s.mode(), Session::Mode::kReady);
     // Still held when the state returns: no re-engage.
-    EXPECT_EQ(s.tick(sample(there, true), kArm).act, Command::Act::kNone);
-    s.tick(sample(there, false), kArm);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);
+    f.grip(false);
+    tick(s, f);
     // The controller is still slewing to the last target, so that is the anchor.
-    const Command again = s.tick(sample(there, true), kArm);
+    f.grip(true);
+    const Command again = tick(s, f);
     ASSERT_EQ(again.act, Command::Act::kPublish);
     expect_near(again.eq.getOrigin(), moved.eq.getOrigin());
 }
 
 TEST(Session, VetoHoldsOnceStaysEngagedAndLetsGo)
 {
-    Session s(Config{}, kArm, 0);
-    calibrate(s, 0.0);
-    s.tick(sample(kHand, true), kArm);
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
     // Pretend a joint stop lies beyond x + 15 mm.
     const teleop_law::Veto veto = [](const tf2::Transform &eq) {
         return eq.getOrigin().x() > kArm.getOrigin().x() + 0.015 ? std::string("J2 at its stop")
                                                                  : std::string();
     };
-    tf2::Vector3 hand = kHand;
     Command c;
     for (int i = 0; i < 4; ++i) {  // 10 mm of target per step at scale 0.5
-        hand += xr_from_base(0, {0.02, 0, 0});
-        c = s.tick(sample(hand, true), kArm, veto);
+        f.hand += xr_from_base(0, {0.02, 0, 0});
+        c = tick(s, f, kArm, veto);
         if (c.act != Command::Act::kPublish) {
             break;
         }
@@ -480,10 +759,9 @@ TEST(Session, VetoHoldsOnceStaysEngagedAndLetsGo)
     expect_near(c.eq.getOrigin(), kArm.getOrigin());
     EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
     // Pushing further: no second hold on the wire.
-    hand += xr_from_base(0, {0.02, 0, 0});
-    EXPECT_EQ(s.tick(sample(hand, true), kArm, veto).act, Command::Act::kNone);
+    f.hand += xr_from_base(0, {0.02, 0, 0});
+    EXPECT_EQ(tick(s, f, kArm, veto).act, Command::Act::kNone);
     // Backing the hand out publishes again, without a re-grab.
-    const tf2::Vector3 back = kHand + xr_from_base(0, {0.02, 0, 0});
-    const Command out = walk(s, hand, back, true, kArm, nullptr, veto);
+    const Command out = walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}), kArm, nullptr, veto);
     EXPECT_EQ(out.act, Command::Act::kPublish);
 }

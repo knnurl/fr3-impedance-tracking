@@ -14,16 +14,18 @@
 
 // Pure law for Quest 2 teleoperation on the Cartesian-impedance backend: the
 // rotation from the WebXR reference space to the robot base, its yaw
-// calibration, the clutch with relative mapping, the heartbeat, and the clamps
-// on what may be published. Position only; orientation comes at M6. No ROS
-// here, so every decision is unit-tested (test/test_teleop_law.cpp).
+// calibration, the clutch with relative mapping, the input checks, and the
+// clamps on what may be published. Position only; orientation comes at M6.
+// No ROS here, so every decision is unit-tested (test/test_teleop_law.cpp).
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
+#include <utility>
 
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Transform.h>
@@ -40,6 +42,7 @@ using tracking_law::finite_vec;
 using tracking_law::mm;
 
 // Every entry is a node parameter; the defaults here are only for the tests.
+// Comparisons against these are written to fail closed on NaN.
 struct Config
 {
     double scale{0.5};             // robot metres per hand metre
@@ -61,11 +64,21 @@ struct Config
     double calib_min_m{0.15};
     double calib_max_slope{0.25};  // |vertical| / horizontal, ~14 deg
     double calib_axis_tol_rad{0.35};
-    // Largest hand motion between two ticks that is still a hand. 80 mm in a
-    // 10 ms tick is 8 m/s; a fast flick peaks near 2 m/s, so even two merged
-    // XR frames pass. A tracking relocalisation teleports further, and the
-    // lead cap alone would still chase it for 60 mm.
-    double max_hand_step_m{0.08};
+    // The jump guard: a new frame may be at most this far from the last one,
+    // judged against the headset time between them, so a short gap in the
+    // stream is not mistaken for a teleport. A fast hand peaks near 2 m/s; a
+    // tracking relocalisation moves faster. The slack covers tracking noise.
+    double max_hand_speed_mps{3.0};
+    double hand_step_slack_m{0.02};
+    // The grip is analog. Engaging above one threshold and releasing below a
+    // lower one stops a grip held near a single threshold from chattering.
+    double squeeze_engage{0.6};
+    double squeeze_release{0.3};
+    // Frames arriving later than the best path seen in this window, by more
+    // than input_timeout_s, are stale even though they keep arriving (a
+    // backlog over a slow link). Long enough to remember the best path, short
+    // enough that headset-to-PC clock drift stays well under a millisecond.
+    double lateness_window_s{60.0};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -101,11 +114,11 @@ inline std::string drag_problem(const tf2::Vector3 &d, const Config &cfg)
         return "the controller position is not finite";
     }
     const double across = std::hypot(d.x(), d.y());
-    if (across < cfg.calib_min_m) {
+    if (!(across >= cfg.calib_min_m)) {
         return "the drag was " + mm(across) + " mm across, at least " + mm(cfg.calib_min_m) +
                " mm is needed";
     }
-    if (std::abs(d.z()) > cfg.calib_max_slope * across) {
+    if (!(std::abs(d.z()) <= cfg.calib_max_slope * across)) {
         return "the drag climbed " + deg(std::atan2(std::abs(d.z()), across)) +
                " deg, keep it level";
     }
@@ -137,9 +150,9 @@ inline Calibration calibrate_yaw(const tf2::Vector3 &start_xr, const tf2::Vector
 }
 
 // The second drag, along the robot's +Y, checks the first under the
-// calibrated rotation. A mirrored axis anywhere in the chain (the page, the
-// bridge, this file) lands it near -Y, so it is caught every session rather
-// than only by the unit tests.
+// calibrated rotation. A horizontal mirror anywhere in the chain (the page,
+// the bridge, this file) lands it near -Y, so it is caught every session
+// rather than only by the unit tests.
 inline std::string check_left_drag(double yaw_rad, const tf2::Vector3 &start_xr,
                                    const tf2::Vector3 &end_xr, const Config &cfg)
 {
@@ -149,7 +162,7 @@ inline std::string check_left_drag(double yaw_rad, const tf2::Vector3 &start_xr,
         return why;
     }
     const double off = wrap_pi(std::atan2(d.y(), d.x()) - M_PI_2);
-    if (std::abs(off) > cfg.calib_axis_tol_rad) {
+    if (!(std::abs(off) <= cfg.calib_axis_tol_rad)) {
         return "the +Y drag came out " + deg(std::abs(off)) + " deg from the robot's +Y (limit " +
                deg(cfg.calib_axis_tol_rad) + " deg) - calibrate again";
     }
@@ -184,15 +197,51 @@ inline tf2::Vector3 clamp_target(const tf2::Vector3 &p, const tf2::Vector3 &meas
     return out;
 }
 
-// The latest headset sample, as the node sees it this tick.
+// How much later than the best path a frame arrived, without synchronised
+// clocks: offset = arrival on the PC - send time on the headset is the true
+// delay plus an unknown, constant clock difference, so its excess over the
+// smallest offset in a recent window is how late this frame is. The window
+// minimum is kept in a monotonic deque, so each update is amortised O(1).
+class LatenessMeter
+{
+public:
+    void reset() { window_.clear(); }
+
+    double update(double arrival_s, double headset_s, double window_s)
+    {
+        const double offset = arrival_s - headset_s;
+        while (!window_.empty() && window_.back().second >= offset) {
+            window_.pop_back();
+        }
+        window_.emplace_back(arrival_s, offset);
+        while (window_.front().first < arrival_s - window_s) {
+            window_.pop_front();
+        }
+        return offset - window_.front().second;
+    }
+
+private:
+    std::deque<std::pair<double, double>> window_;  // (arrival, offset), offsets increasing
+};
+
+// The newest headset frame, as the node sees it this tick. The node repeats
+// the same frame on ticks with nothing new; `seq` tells the law which is which.
 struct Input
 {
     tf2::Vector3 grip_xr{NAN, NAN, NAN};  // grip-space position in the XR reference space, m
-    bool tracked{true};   // false when the headset only estimates the pose (out of view)
-    bool squeeze{false};  // the grip button: the clutch
-    double age_s{NAN};    // since the bridge stamped it on arrival; NaN = none yet
-    // How many reference-space resets (a recenter) the page has seen. A count
-    // rather than a flag, so a dropped message cannot hide one.
+    bool tracked{true};          // false when the headset only estimates the pose (out of view)
+    bool visible{true};          // false when the XR session is hidden or blurred (a system menu)
+    double squeeze{0.0};         // the grip button, analog 0 to 1: the clutch
+    uint32_t presses{0};         // grip presses the page has counted; catches one hidden in a gap
+    uint32_t seq{0};             // the page's frame counter
+    double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
+    double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
+    double age_s{NAN};           // how long ago that was; NaN = no input yet
+    // Which XR session and how many reference-space resets (recentres) the
+    // frame comes from. Either changing means a new reference space, so the
+    // calibrated yaw no longer holds. Counters rather than flags, so a
+    // dropped message cannot hide one.
+    uint32_t xr_session{0};
     uint32_t space_resets{0};
 };
 
@@ -214,81 +263,100 @@ struct Command
 using Veto = std::function<std::string(const tf2::Transform &)>;
 
 // One TELEOP session, from START to STOP. The node seeds it with the measured
-// pose it published at START, and calls tick() at a fixed rate with the
-// newest sample, after its own robot-state checks (measured_ee is valid).
+// pose it published at START and the XR session it saw then, and calls
+// tick() at a fixed rate with the newest frame, after its own robot-state
+// checks.
 //
-// Calibrate +X, then +Y, then READY. In READY a fresh press of the grip
-// engages: the anchor is the last pose this session published and the hand
-// position is stored. While held, target = anchor + scale * R * (hand - hand
-// at press), clamped. Releasing, stale input, a tracking jump, or a recenter
-// holds at the measured pose and drops the clutch; after an input fault the
-// grip must be seen released before a press counts again, so a burst of old
-// poses after a stall can never move the arm. A vetoed target holds once and
-// stays engaged, so the operator backs out by moving the hand back.
+// Calibrate +X, then +Y, then READY. In READY a press of the grip engages:
+// the anchor is the last pose this session published and the hand position
+// is stored. While held, target = anchor + scale * R * (hand - hand at
+// press), clamped. Releasing, an input fault or a new reference space holds
+// at the measured pose and drops the clutch. After any fault a press counts
+// only once a release has been seen, so a burst of old poses after a stall
+// can never move the arm. A vetoed target holds once and stays engaged, so
+// the operator backs out by moving the hand back.
 class Session
 {
 public:
     enum class Mode { kCalibrateX, kCalibrateY, kReady, kEngaged };
 
-    Session(const Config &cfg, const tf2::Transform &seed, uint32_t space_resets)
-        : cfg_(cfg), last_(seed), resets_(space_resets)
+    Session(const Config &cfg, const tf2::Transform &seed, uint32_t xr_session,
+            uint32_t space_resets)
+        : cfg_(cfg), last_(seed), session_(xr_session), resets_(space_resets)
     {}
 
     Command tick(const Input &in, const tf2::Transform &measured_ee, const Veto &veto = nullptr)
     {
-        if (in.space_resets != resets_) {
-            resets_ = in.space_resets;
-            const bool engaged = mode_ == Mode::kEngaged;
-            restart_calibration();
-            const std::string why = "the headset recentred - calibrate again";
-            return engaged ? hold(measured_ee, why, true) : none(why, true);
+        if (!finite_pose(measured_ee)) {
+            return interrupt("the measured pose is not finite");
         }
-        const bool fresh = in.age_s <= cfg_.input_timeout_s && in.tracked && finite_vec(in.grip_xr);
-        std::string why;
-        if (std::isnan(in.age_s)) {
-            why = "no headset input yet";
-        } else if (!(in.age_s <= cfg_.input_timeout_s)) {
-            why = "headset input stale";
-        } else if (!in.tracked) {
-            why = "the controller is not tracked - keep it in the headset's view";
-        } else if (!finite_vec(in.grip_xr)) {
-            why = "the controller position is not finite";
-        } else if (has_prev_ && (in.grip_xr - prev_grip_).length() > cfg_.max_hand_step_m) {
-            why = "the controller jumped " + mm((in.grip_xr - prev_grip_).length()) +
-                  " mm in one tick - tracking glitch";
+        const bool new_frame = !has_seq_ || in.seq != last_seq_;
+        if (!std::isnan(in.age_s)) {
+            // A new reference space: another XR session (a page reload, VR
+            // left and re-entered), a recentre, or a frame counter that went
+            // backwards (a restarted page, or a second publisher).
+            const bool new_session = in.xr_session != session_ || (has_seq_ && in.seq < last_seq_);
+            if (new_session || in.space_resets != resets_) {
+                session_ = in.xr_session;
+                resets_ = in.space_resets;
+                last_seq_ = in.seq;
+                has_seq_ = true;
+                const bool engaged = mode_ == Mode::kEngaged;
+                restart_calibration();
+                const std::string why = new_session ? "a new headset session - calibrate again"
+                                                    : "the headset recentred - calibrate again";
+                return engaged ? hold(measured_ee, why, true) : none(why, true);
+            }
+            last_seq_ = in.seq;
+            has_seq_ = true;
         }
-        // After a stall the first sample is not judged against a stale one;
-        // after a jump the new place is the reference, so one glitch faults once.
-        has_prev_ = fresh;
-        if (fresh) {
-            prev_grip_ = in.grip_xr;
-        }
-        if (!why.empty()) {
+        const std::string bad = input_fault(in, new_frame);
+        if (!bad.empty()) {
             const bool engaged = mode_ == Mode::kEngaged;
             drop_clutch();
-            return engaged ? hold(measured_ee, why, true) : none(why, true);
+            return engaged ? hold(measured_ee, bad, true) : none(bad, true);
         }
-        const bool press = in.squeeze && !was_squeezed_;
-        const bool release = !in.squeeze && was_squeezed_;
-        was_squeezed_ = in.squeeze;
+
+        // The grip, with hysteresis. A press is the grip going down, or the
+        // page's press count moving while it looked held throughout: a
+        // release and a press inside one gap.
+        bool squeezed = squeezed_;
+        if (in.squeeze >= cfg_.squeeze_engage) {
+            squeezed = true;
+        } else if (in.squeeze <= cfg_.squeeze_release) {
+            squeezed = false;
+        }
+        const bool recount = has_presses_ && in.presses != last_presses_;
+        const bool press = squeezed && (!squeezed_ || recount);
+        const bool release = !squeezed && squeezed_;
+        squeezed_ = squeezed;
+        last_presses_ = in.presses;
+        has_presses_ = true;
+        if (!squeezed) {
+            release_required_ = false;
+        }
+        const bool armed = press && !release_required_;
 
         switch (mode_) {
             case Mode::kCalibrateX:
             case Mode::kCalibrateY:
-                return calibrate(in, press, release);
+                return calibrate(in, armed, release);
             case Mode::kReady:
-                if (!press) {
+                if (!armed) {
                     return none({}, false);
                 }
-                mode_ = Mode::kEngaged;
-                anchor_ = last_;
-                hand0_ = in.grip_xr;
-                vetoed_ = false;
+                engage(in);
                 break;
             case Mode::kEngaged:
-                if (!in.squeeze) {
+                if (!squeezed) {
                     mode_ = Mode::kReady;
                     return hold(measured_ee, "clutch released", false);
+                }
+                if (press) {
+                    // Released and pressed again inside a gap: re-anchor
+                    // where the target is, so the hidden reposition of the
+                    // hand does not drive the arm back.
+                    engage(in);
                 }
                 break;
         }
@@ -331,6 +399,59 @@ public:
     const tf2::Transform &last_published() const { return last_; }
 
 private:
+    // Empty if this frame may drive the arm, otherwise why not. Judged
+    // per new frame: a repeated frame (the node ticks faster than the
+    // headset sends) carries no new motion, and only its age grows.
+    std::string input_fault(const Input &in, bool new_frame)
+    {
+        std::string why;
+        if (std::isnan(in.age_s)) {
+            why = "no headset input yet";
+        } else if (!(in.age_s <= cfg_.input_timeout_s)) {
+            why = "headset input stale";
+        } else if (!in.visible) {
+            why = "the headset is not showing the session - close any system menu";
+        } else if (!in.tracked) {
+            why = "the controller is not tracked - keep it in the headset's view";
+        } else if (!finite_vec(in.grip_xr)) {
+            why = "the controller position is not finite";
+        } else if (!std::isfinite(in.headset_time_s) || !std::isfinite(in.arrival_s)) {
+            why = "the headset frame has no usable time";
+        }
+        if (!why.empty()) {
+            has_prev_ = false;  // the next good frame is not judged against an old one
+            return why;
+        }
+        if (new_frame) {
+            late_s_ = lateness_.update(in.arrival_s, in.headset_time_s, cfg_.lateness_window_s);
+            const tf2::Vector3 step = in.grip_xr - prev_grip_;
+            const double dt = std::max(0.0, in.headset_time_s - prev_time_);
+            const bool jumped = has_prev_ && !(step.length() <= cfg_.max_hand_speed_mps * dt +
+                                                                    cfg_.hand_step_slack_m);
+            if (jumped) {
+                why = "the controller jumped " + mm(step.length()) + " mm in " + mm(dt) +
+                      " ms - tracking glitch";
+            }
+            // After a jump the new place is the reference, so one glitch
+            // faults once.
+            prev_grip_ = in.grip_xr;
+            prev_time_ = in.headset_time_s;
+            has_prev_ = true;
+        }
+        if (why.empty() && !(late_s_ <= cfg_.input_timeout_s)) {
+            why = "headset frames arriving " + mm(late_s_) + " ms late";
+        }
+        return why;
+    }
+
+    void engage(const Input &in)
+    {
+        mode_ = Mode::kEngaged;
+        anchor_ = last_;
+        hand0_ = in.grip_xr;
+        vetoed_ = false;
+    }
+
     Command none(const std::string &why, bool fault)
     {
         return {Command::Act::kNone, last_, why, fault};
@@ -348,7 +469,7 @@ private:
         if (mode_ == Mode::kEngaged) {
             mode_ = Mode::kReady;
         }
-        was_squeezed_ = true;
+        release_required_ = true;
         dragging_ = false;
         vetoed_ = false;
     }
@@ -356,10 +477,13 @@ private:
     void restart_calibration()
     {
         mode_ = Mode::kCalibrateX;
+        release_required_ = true;
         dragging_ = false;
-        was_squeezed_ = true;
-        yaw_ = NAN;
         vetoed_ = false;
+        has_prev_ = false;  // the new space's first frame is not a jump
+        lateness_.reset();  // nor is a restarted headset clock late
+        late_s_ = 0.0;
+        yaw_ = NAN;
     }
 
     // The robot never moves while calibrating: the grip only marks drags.
@@ -386,7 +510,7 @@ private:
         const std::string why = check_left_drag(yaw_, drag_start_, in.grip_xr, cfg_);
         if (!why.empty()) {
             restart_calibration();
-            was_squeezed_ = false;  // the grip is released now; the next press starts a drag
+            release_required_ = false;  // the grip is released now; the next press starts a drag
             return none("+Y drag rejected: " + why, true);
         }
         rot_ = base_from_xr(yaw_);
@@ -397,10 +521,23 @@ private:
     Config cfg_;
     Mode mode_{Mode::kCalibrateX};
     tf2::Transform last_;
+    uint32_t session_;
     uint32_t resets_;
-    bool was_squeezed_{true};
+    bool has_seq_{false};
+    uint32_t last_seq_{0};
+    // The clutch: the grip's hysteresis state, the page's press count, and
+    // whether a release must be seen before a press counts (set by START and
+    // every fault).
+    bool squeezed_{false};
+    bool has_presses_{false};
+    uint32_t last_presses_{0};
+    bool release_required_{true};
+    // The jump guard and the lateness meter.
     bool has_prev_{false};
     tf2::Vector3 prev_grip_;
+    double prev_time_{NAN};
+    LatenessMeter lateness_;
+    double late_s_{0.0};
     bool dragging_{false};
     bool vetoed_{false};
     tf2::Vector3 drag_start_;

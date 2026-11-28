@@ -103,7 +103,11 @@
     teleop_state_timeout_s: 0.1         # s; as tracking_state_timeout_s
     teleop_scale: 0.5                   # robot m per hand m; at most 1, reach comes from re-grabbing
     teleop_max_lead_m: 0.060            # m; target-to-arm cap = the worst coast if the node dies. At most the panel's 60 mm
-    teleop_max_hand_step_m: 0.08        # m per tick; 8 m/s, a tracking glitch rather than a hand
+    teleop_max_hand_speed_mps: 3.0      # m/s between frames, judged on headset time; a hand peaks near 2 m/s, a relocalisation is faster
+    teleop_hand_step_slack_m: 0.02      # m added to that, for tracking noise
+    teleop_squeeze_engage: 0.6          # grip value that engages the clutch
+    teleop_squeeze_release: 0.3         # and that releases it; the gap stops chatter
+    teleop_lateness_window_s: 60.0      # s of best-path memory for the late-frame check
     teleop_box_x_m: [0.20, 0.80]        # m, base frame; the panel writes its box before every START
     teleop_box_y_m: [-0.45, 0.45]
     teleop_box_z_max_m: 0.80

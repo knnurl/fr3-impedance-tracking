@@ -84,7 +84,11 @@ struct Params
     double state_timeout_s{0.1};
     double scale{0.5};
     double max_lead_m{0.060};
-    double max_hand_step_m{0.08};
+    double max_hand_speed_mps{3.0};
+    double hand_step_slack_m{0.02};
+    double squeeze_engage{0.6};
+    double squeeze_release{0.3};
+    double lateness_window_s{60.0};
     double z_floor_m{0.10};
     std::vector<double> box_x_m, box_y_m;  // START re-reads them
     double box_z_max_m{0.80};
@@ -135,12 +139,19 @@ public:
 
         rclcpp::SubscriptionOptions sub_options;
         sub_options.callback_group = tick_group_;
+        // Best effort, depth 1: it matches a bridge publishing reliable or best
+        // effort, and only the newest frame matters. A frame's age runs from
+        // its FIRST arrival, so a resend of the same frame never refreshes
+        // the heartbeat.
         input_sub_ = create_subscription<XrInput>(
-            params_.input_topic, rclcpp::QoS(1),
+            params_.input_topic, rclcpp::QoS(1).best_effort(),
             [this](XrInput::SharedPtr msg) {
                 std::lock_guard<std::mutex> lock(input_mutex_);
+                if (!latest_input_ || msg->seq != latest_input_->seq ||
+                    msg->xr_session != latest_input_->xr_session) {
+                    latest_input_arrival_ = std::chrono::steady_clock::now();
+                }
                 latest_input_ = *msg;
-                latest_input_arrival_ = std::chrono::steady_clock::now();
             },
             sub_options);
         state_sub_ = create_subscription<franka_msgs::msg::FrankaRobotState>(
@@ -272,7 +283,11 @@ private:
         get("teleop_state_timeout_s", p.state_timeout_s);
         get("teleop_scale", p.scale);
         get("teleop_max_lead_m", p.max_lead_m);
-        get("teleop_max_hand_step_m", p.max_hand_step_m);
+        get("teleop_max_hand_speed_mps", p.max_hand_speed_mps);
+        get("teleop_hand_step_slack_m", p.hand_step_slack_m);
+        get("teleop_squeeze_engage", p.squeeze_engage);
+        get("teleop_squeeze_release", p.squeeze_release);
+        get("teleop_lateness_window_s", p.lateness_window_s);
         get("teleop_box_x_m", p.box_x_m);
         get("teleop_box_y_m", p.box_y_m);
         get("teleop_box_z_max_m", p.box_z_max_m);
@@ -293,7 +308,10 @@ private:
             {"teleop_input_timeout_s", p.input_timeout_s},
             {"teleop_state_timeout_s", p.state_timeout_s},
             {"teleop_max_lead_m", p.max_lead_m},
-            {"teleop_max_hand_step_m", p.max_hand_step_m},
+            {"teleop_max_hand_speed_mps", p.max_hand_speed_mps},
+            {"teleop_hand_step_slack_m", p.hand_step_slack_m},
+            {"teleop_lateness_window_s", p.lateness_window_s},
+            {"teleop_profile_timeout_s", p.profile_timeout_s},
             {"teleop_buzz_stop_nm", p.buzz_stop_nm},
             {"teleop_setpoint_slew_mps", p.slew_mps},
             {"teleop_setpoint_slew_rps", p.slew_rps},
@@ -312,6 +330,30 @@ private:
         // The same ceiling TRACK and the panel hold the equilibrium lead to.
         if (p.max_lead_m > 0.060) {
             throw std::runtime_error("teleop_max_lead_m must not exceed the panel's 60 mm cap");
+        }
+        // The heartbeat only means something if the loop runs well inside it,
+        // and a long one would let a stall drive the arm.
+        if (!(p.input_timeout_s <= 0.5)) {
+            throw std::runtime_error("teleop_input_timeout_s must be at most 0.5 s");
+        }
+        if (!(p.period_s < p.input_timeout_s / 2.0)) {
+            throw std::runtime_error("teleop_period_s must be under half teleop_input_timeout_s");
+        }
+        if (!(p.settle_s >= 0.0 && p.settle_s <= 5.0)) {
+            throw std::runtime_error("teleop_settle_s must be in [0, 5]");
+        }
+        // Written so NaN fails: these switch safety checks on and off.
+        if (!(p.calib_max_slope > 0.0 && p.calib_max_slope <= 1.0)) {
+            throw std::runtime_error("teleop_calib_max_slope must be in (0, 1]");
+        }
+        if (!(p.calib_axis_tol_rad > 0.0 && p.calib_axis_tol_rad <= 0.5)) {
+            throw std::runtime_error("teleop_calib_axis_tol_rad must be in (0, 0.5]");
+        }
+        if (!(p.squeeze_release > 0.0 && p.squeeze_release < p.squeeze_engage &&
+              p.squeeze_engage < 1.0)) {
+            throw std::runtime_error(
+                "teleop_squeeze_release and teleop_squeeze_engage must satisfy 0 < release < "
+                "engage < 1");
         }
         if (p.joint_lower.size() != 7 || p.joint_upper.size() != 7) {
             throw std::runtime_error("tracking_joint_lower/upper need 7 entries each");
@@ -422,10 +464,11 @@ private:
         return buzz_nm_;
     }
 
-    // The newest headset sample for the law. Its age is from the bridge's
-    // header stamp, which is PC time at arrival in the bridge, so it also
-    // counts the bridge-to-node hop; arrival here only when the stamp is
-    // unusable (zero, or from the future).
+    // The newest headset frame for the law. Its age runs from the frame's
+    // first arrival here, or from the bridge's header stamp (PC time at
+    // arrival in the bridge) when that is older, which also counts the
+    // bridge-to-node hop. Arrival is on the node's steady clock, which the
+    // law's lateness meter needs to be monotonic.
     teleop_law::Input latest_input()
     {
         std::lock_guard<std::mutex> lock(input_mutex_);
@@ -436,7 +479,14 @@ private:
         const auto &m = *latest_input_;
         in.grip_xr = tf2::Vector3(m.grip.position.x, m.grip.position.y, m.grip.position.z);
         in.tracked = m.tracked;
+        in.visible = m.visibility == "visible";
         in.squeeze = m.squeeze;
+        in.presses = m.squeeze_presses;
+        in.seq = m.seq;
+        in.headset_time_s = m.headset_time_ms / 1000.0;
+        in.arrival_s =
+            std::chrono::duration<double>(latest_input_arrival_.time_since_epoch()).count();
+        in.xr_session = m.xr_session;
         in.space_resets = m.space_resets;
         in.age_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - latest_input_arrival_)
@@ -521,7 +571,10 @@ private:
         if (!in.tracked) {
             return "the controller is not tracked - bring it into the headset's view";
         }
-        if (in.squeeze) {
+        if (!in.visible) {
+            return "the headset is not showing the session - close any system menu";
+        }
+        if (!(in.squeeze <= params_.squeeze_release)) {
             return "release the grip before TELEOP";
         }
         const auto floating = read_controller_params({"float_mode"});
@@ -597,7 +650,11 @@ private:
         cfg.scale = params_.scale;
         cfg.input_timeout_s = params_.input_timeout_s;
         cfg.max_lead_m = params_.max_lead_m;
-        cfg.max_hand_step_m = params_.max_hand_step_m;
+        cfg.max_hand_speed_mps = params_.max_hand_speed_mps;
+        cfg.hand_step_slack_m = params_.hand_step_slack_m;
+        cfg.squeeze_engage = params_.squeeze_engage;
+        cfg.squeeze_release = params_.squeeze_release;
+        cfg.lateness_window_s = params_.lateness_window_s;
         cfg.z_floor_m = params_.z_floor_m;
         cfg.box_x_min = box_x[0];
         cfg.box_x_max = box_x[1];
@@ -607,7 +664,8 @@ private:
         cfg.calib_min_m = params_.calib_min_m;
         cfg.calib_max_slope = params_.calib_max_slope;
         cfg.calib_axis_tol_rad = params_.calib_axis_tol_rad;
-        session_.emplace(cfg, seed, latest_input().space_resets);
+        const teleop_law::Input now = latest_input();
+        session_.emplace(cfg, seed, now.xr_session, now.space_resets);
         last_mode_ = session_->mode();
         fault_.clear();
         active_ = true;  // last: everything the tick reads is in place
