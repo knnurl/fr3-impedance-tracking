@@ -64,4 +64,6 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_tracking_law tf2)
 endif()
 
+# fr3_teleop reuses tracking_law.hpp.
+ament_export_include_directories(include)
 ament_package()
