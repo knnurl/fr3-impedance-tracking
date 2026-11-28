@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include <tf2/LinearMath/Matrix3x3.h>
@@ -187,22 +188,30 @@ inline tf2::Vector3 clamp_target(const tf2::Vector3 &p, const tf2::Vector3 &meas
 struct Input
 {
     tf2::Vector3 grip_xr{NAN, NAN, NAN};  // grip-space position in the XR reference space, m
-    bool squeeze{false};                  // the grip button: the clutch
-    double age_s{NAN};                    // since the bridge stamped it on arrival; NaN = none yet
+    bool tracked{true};   // false when the headset only estimates the pose (out of view)
+    bool squeeze{false};  // the grip button: the clutch
+    double age_s{NAN};    // since the bridge stamped it on arrival; NaN = none yet
     // How many reference-space resets (a recenter) the page has seen. A count
     // rather than a flag, so a dropped message cannot hide one.
     uint32_t space_resets{0};
 };
 
 // What a tick does. kHold publishes the measured pose once, so the arm stops
-// where it is instead of coasting on to the last target.
+// where it is instead of coasting on to the last target. `fault` separates
+// what the operator must be told (stale input, a jump, a recentre, a veto)
+// from the ordinary (a release, a clamp).
 struct Command
 {
     enum class Act { kNone, kPublish, kHold };
     Act act{Act::kNone};
     tf2::Transform eq;
     std::string reason;
+    bool fault{false};
 };
+
+// A last check on a target before it is committed (the node's joint-limit
+// veto): empty to allow it, otherwise why not.
+using Veto = std::function<std::string(const tf2::Transform &)>;
 
 // One TELEOP session, from START to STOP. The node seeds it with the measured
 // pose it published at START, and calls tick() at a fixed rate with the
@@ -214,7 +223,8 @@ struct Command
 // at press), clamped. Releasing, stale input, a tracking jump, or a recenter
 // holds at the measured pose and drops the clutch; after an input fault the
 // grip must be seen released before a press counts again, so a burst of old
-// poses after a stall can never move the arm.
+// poses after a stall can never move the arm. A vetoed target holds once and
+// stays engaged, so the operator backs out by moving the hand back.
 class Session
 {
 public:
@@ -224,19 +234,25 @@ public:
         : cfg_(cfg), last_(seed), resets_(space_resets)
     {}
 
-    Command tick(const Input &in, const tf2::Transform &measured_ee)
+    Command tick(const Input &in, const tf2::Transform &measured_ee, const Veto &veto = nullptr)
     {
         if (in.space_resets != resets_) {
             resets_ = in.space_resets;
             const bool engaged = mode_ == Mode::kEngaged;
             restart_calibration();
             const std::string why = "the headset recentred - calibrate again";
-            return engaged ? hold(measured_ee, why) : none(why);
+            return engaged ? hold(measured_ee, why, true) : none(why, true);
         }
-        const bool fresh = in.age_s <= cfg_.input_timeout_s && finite_vec(in.grip_xr);
+        const bool fresh = in.age_s <= cfg_.input_timeout_s && in.tracked && finite_vec(in.grip_xr);
         std::string why;
-        if (!fresh) {
-            why = std::isnan(in.age_s) ? "no headset input yet" : "headset input stale";
+        if (std::isnan(in.age_s)) {
+            why = "no headset input yet";
+        } else if (!(in.age_s <= cfg_.input_timeout_s)) {
+            why = "headset input stale";
+        } else if (!in.tracked) {
+            why = "the controller is not tracked - keep it in the headset's view";
+        } else if (!finite_vec(in.grip_xr)) {
+            why = "the controller position is not finite";
         } else if (has_prev_ && (in.grip_xr - prev_grip_).length() > cfg_.max_hand_step_m) {
             why = "the controller jumped " + mm((in.grip_xr - prev_grip_).length()) +
                   " mm in one tick - tracking glitch";
@@ -248,13 +264,9 @@ public:
             prev_grip_ = in.grip_xr;
         }
         if (!why.empty()) {
-            was_squeezed_ = true;  // a press only counts once a release is seen
-            dragging_ = false;
-            if (mode_ == Mode::kEngaged) {
-                mode_ = Mode::kReady;
-                return hold(measured_ee, why);
-            }
-            return none(why);
+            const bool engaged = mode_ == Mode::kEngaged;
+            drop_clutch();
+            return engaged ? hold(measured_ee, why, true) : none(why, true);
         }
         const bool press = in.squeeze && !was_squeezed_;
         const bool release = !in.squeeze && was_squeezed_;
@@ -266,16 +278,17 @@ public:
                 return calibrate(in, press, release);
             case Mode::kReady:
                 if (!press) {
-                    return none({});
+                    return none({}, false);
                 }
                 mode_ = Mode::kEngaged;
                 anchor_ = last_;
                 hand0_ = in.grip_xr;
+                vetoed_ = false;
                 break;
             case Mode::kEngaged:
                 if (!in.squeeze) {
                     mode_ = Mode::kReady;
-                    return hold(measured_ee, "clutch released");
+                    return hold(measured_ee, "clutch released", false);
                 }
                 break;
         }
@@ -284,12 +297,33 @@ public:
         const tf2::Vector3 p = clamp_target(want, measured_ee.getOrigin(), cfg_, &cut);
         const tf2::Transform eq(anchor_.getRotation(), p);
         if (!finite_pose(eq)) {
-            mode_ = Mode::kReady;
-            was_squeezed_ = true;
-            return hold(measured_ee, "the target pose is not finite");
+            drop_clutch();
+            return hold(measured_ee, "the target pose is not finite", true);
         }
+        if (veto) {
+            const std::string no = veto(eq);
+            if (!no.empty()) {
+                if (vetoed_) {
+                    return none(no, true);  // the hold already went out
+                }
+                vetoed_ = true;
+                return hold(measured_ee, no, true);
+            }
+        }
+        vetoed_ = false;
         last_ = eq;
-        return {Command::Act::kPublish, eq, cut};
+        return {Command::Act::kPublish, eq, cut, false};
+    }
+
+    // The node could not read the arm (stale robot state), so it cannot
+    // publish a hold: drop the clutch and publish nothing. The controller
+    // finishes slewing to the last target, at most max_lead_m away, and that
+    // target stays the anchor for the next engage.
+    Command interrupt(const std::string &why)
+    {
+        has_prev_ = false;
+        drop_clutch();
+        return none(why, true);
     }
 
     Mode mode() const { return mode_; }
@@ -297,12 +331,26 @@ public:
     const tf2::Transform &last_published() const { return last_; }
 
 private:
-    Command none(const std::string &why) { return {Command::Act::kNone, last_, why}; }
+    Command none(const std::string &why, bool fault)
+    {
+        return {Command::Act::kNone, last_, why, fault};
+    }
 
-    Command hold(const tf2::Transform &measured_ee, const std::string &why)
+    Command hold(const tf2::Transform &measured_ee, const std::string &why, bool fault)
     {
         last_ = measured_ee;
-        return {Command::Act::kHold, measured_ee, why};
+        return {Command::Act::kHold, measured_ee, why, fault};
+    }
+
+    // Out of ENGAGED, and a press counts only once a release is seen.
+    void drop_clutch()
+    {
+        if (mode_ == Mode::kEngaged) {
+            mode_ = Mode::kReady;
+        }
+        was_squeezed_ = true;
+        dragging_ = false;
+        vetoed_ = false;
     }
 
     void restart_calibration()
@@ -311,6 +359,7 @@ private:
         dragging_ = false;
         was_squeezed_ = true;
         yaw_ = NAN;
+        vetoed_ = false;
     }
 
     // The robot never moves while calibrating: the grip only marks drags.
@@ -319,30 +368,30 @@ private:
         if (press) {
             dragging_ = true;
             drag_start_ = in.grip_xr;
-            return none({});
+            return none({}, false);
         }
         if (!(release && dragging_)) {
-            return none({});
+            return none({}, false);
         }
         dragging_ = false;
         if (mode_ == Mode::kCalibrateX) {
             const Calibration c = calibrate_yaw(drag_start_, in.grip_xr, cfg_);
             if (!c.ok) {
-                return none("+X drag rejected: " + c.reason);
+                return none("+X drag rejected: " + c.reason, true);
             }
             yaw_ = c.yaw_rad;
             mode_ = Mode::kCalibrateY;
-            return none({});
+            return none({}, false);
         }
         const std::string why = check_left_drag(yaw_, drag_start_, in.grip_xr, cfg_);
         if (!why.empty()) {
             restart_calibration();
             was_squeezed_ = false;  // the grip is released now; the next press starts a drag
-            return none("+Y drag rejected: " + why);
+            return none("+Y drag rejected: " + why, true);
         }
         rot_ = base_from_xr(yaw_);
         mode_ = Mode::kReady;
-        return none({});
+        return none({}, false);
     }
 
     Config cfg_;
@@ -353,6 +402,7 @@ private:
     bool has_prev_{false};
     tf2::Vector3 prev_grip_;
     bool dragging_{false};
+    bool vetoed_{false};
     tf2::Vector3 drag_start_;
     double yaw_{NAN};
     tf2::Matrix3x3 rot_;

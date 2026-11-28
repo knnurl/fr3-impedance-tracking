@@ -64,12 +64,13 @@ const tf2::Vector3 kHand(0.1, 1.2, -0.3);  // somewhere in the XR space
 // hand does between 100 Hz ticks (the jump guard rejects teleports), and
 // returns the last tick's command. `all_none` is cleared if any tick acted.
 Command walk(Session &s, const tf2::Vector3 &from, const tf2::Vector3 &to, bool squeeze,
-             const tf2::Transform &arm = kArm, bool *all_none = nullptr)
+             const tf2::Transform &arm = kArm, bool *all_none = nullptr,
+             const teleop_law::Veto &veto = nullptr)
 {
     const int n = std::max(1, static_cast<int>(std::ceil((to - from).length() / 0.02)));
     Command c;
     for (int i = 1; i <= n; ++i) {
-        c = s.tick(sample(from + (to - from) * (static_cast<double>(i) / n), squeeze), arm);
+        c = s.tick(sample(from + (to - from) * (static_cast<double>(i) / n), squeeze), arm, veto);
         if (all_none && c.act != Command::Act::kNone) {
             *all_none = false;
         }
@@ -405,4 +406,84 @@ TEST(Session, FastHandIsClampedToTheLeadCap)
     const tf2::Transform caught(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.48, 0, 0));
     const Command later = s.tick(sample(end, true), caught);
     expect_near(later.eq.getOrigin(), kArm.getOrigin() + tf2::Vector3(0.5, 0, 0));
+}
+
+TEST(Session, UntrackedControllerHoldsAsAFault)
+{
+    Session s(Config{}, kArm, 0);
+    calibrate(s, 0.0);
+    s.tick(sample(kHand, true), kArm);
+    Input lost = sample(kHand, true);
+    lost.tracked = false;
+    const Command c = s.tick(lost, kArm);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("not tracked"), std::string::npos);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+}
+
+TEST(Session, ReleaseIsNotAFaultButStaleIs)
+{
+    Session s(Config{}, kArm, 0);
+    calibrate(s, 0.0);
+    s.tick(sample(kHand, true), kArm);
+    const Command rel = s.tick(sample(kHand, false), kArm);
+    EXPECT_EQ(rel.act, Command::Act::kHold);
+    EXPECT_FALSE(rel.fault);
+    s.tick(sample(kHand, true), kArm);
+    EXPECT_TRUE(s.tick(sample(kHand, true, 0.3), kArm).fault);
+}
+
+TEST(Session, InterruptDropsTheClutchAndKeepsTheTargetAsAnchor)
+{
+    Session s(Config{}, kArm, 0);
+    calibrate(s, 0.0);
+    s.tick(sample(kHand, true), kArm);
+    const tf2::Vector3 there = kHand + xr_from_base(0, {0.04, 0, 0});
+    const Command moved = s.tick(sample(there, true), kArm);
+    ASSERT_EQ(moved.act, Command::Act::kPublish);
+    // The robot state went stale: nothing can be published.
+    const Command c = s.interrupt("robot state stale");
+    EXPECT_EQ(c.act, Command::Act::kNone);
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+    // Still held when the state returns: no re-engage.
+    EXPECT_EQ(s.tick(sample(there, true), kArm).act, Command::Act::kNone);
+    s.tick(sample(there, false), kArm);
+    // The controller is still slewing to the last target, so that is the anchor.
+    const Command again = s.tick(sample(there, true), kArm);
+    ASSERT_EQ(again.act, Command::Act::kPublish);
+    expect_near(again.eq.getOrigin(), moved.eq.getOrigin());
+}
+
+TEST(Session, VetoHoldsOnceStaysEngagedAndLetsGo)
+{
+    Session s(Config{}, kArm, 0);
+    calibrate(s, 0.0);
+    s.tick(sample(kHand, true), kArm);
+    // Pretend a joint stop lies beyond x + 15 mm.
+    const teleop_law::Veto veto = [](const tf2::Transform &eq) {
+        return eq.getOrigin().x() > kArm.getOrigin().x() + 0.015 ? std::string("J2 at its stop")
+                                                                 : std::string();
+    };
+    tf2::Vector3 hand = kHand;
+    Command c;
+    for (int i = 0; i < 4; ++i) {  // 10 mm of target per step at scale 0.5
+        hand += xr_from_base(0, {0.02, 0, 0});
+        c = s.tick(sample(hand, true), kArm, veto);
+        if (c.act != Command::Act::kPublish) {
+            break;
+        }
+    }
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    expect_near(c.eq.getOrigin(), kArm.getOrigin());
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
+    // Pushing further: no second hold on the wire.
+    hand += xr_from_base(0, {0.02, 0, 0});
+    EXPECT_EQ(s.tick(sample(hand, true), kArm, veto).act, Command::Act::kNone);
+    // Backing the hand out publishes again, without a re-grab.
+    const tf2::Vector3 back = kHand + xr_from_base(0, {0.02, 0, 0});
+    const Command out = walk(s, hand, back, true, kArm, nullptr, veto);
+    EXPECT_EQ(out.act, Command::Act::kPublish);
 }
