@@ -18,6 +18,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -52,6 +53,18 @@ install(TARGETS teleop_node
 install(DIRECTORY include/
   DESTINATION include)
 
+# The bridge from the WebXR page: its protocol as a Python package, the node
+# as `ros2 run fr3_teleop xr_bridge`, the USB helper, and the page itself.
+ament_python_install_package(fr3_teleop_bridge)
+install(PROGRAMS scripts/xr_bridge.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME xr_bridge)
+install(PROGRAMS scripts/quest_usb.sh
+  DESTINATION lib/${PROJECT_NAME})
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/web)
+  install(DIRECTORY web DESTINATION share/${PROJECT_NAME})
+endif()
+
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_lint_auto REQUIRED)
@@ -65,8 +78,18 @@ if(BUILD_TESTING)
   target_compile_features(test_teleop_law PRIVATE cxx_std_17)
   ament_target_dependencies(test_teleop_law tf2 fr3_tracking)
 
-  # The real teleop_node in a fake cell with a fake headset, on DDS domain 86.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(bridge_protocol test/test_bridge_protocol.py)
+
+  # The real xr_bridge, fed by a scripted page, into the real teleop_node, on
+  # DDS domain 89.
   find_program(PYTHON3 python3 REQUIRED)
+  ament_add_test(bridge_smoke
+    COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/test/bridge_smoke.py"
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 180)
+
+  # The real teleop_node in a fake cell with a fake headset, on DDS domain 86.
   ament_add_test(teleop_smoke
     COMMAND "${PYTHON3}" "${CMAKE_CURRENT_SOURCE_DIR}/test/teleop_smoke.py"
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO

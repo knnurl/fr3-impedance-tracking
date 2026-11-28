@@ -1,0 +1,85 @@
+# fr3_teleop
+
+Quest 2 teleoperation on the [impedance controller](../fr3_mating_controllers/):
+the right controller's motion drives the controller's equilibrium, through a
+clutch, so the arm follows the hand while the grip is held. Work in progress:
+position only; orientation and the gripper come later.
+
+```
+Quest Browser page --WebSocket--> xr_bridge --XrInput--> teleop_node --equilibrium--> controller
+       ^                              |                       |
+       +----------- vibration --------+<--- ~/feedback -------+
+```
+
+## Run it
+
+Over USB, with the Quest in developer mode:
+
+```bash
+ros2 run fr3_teleop quest_usb.sh --awake   # map the ports; keep the headset awake on its stand
+ros2 run fr3_teleop xr_bridge              # serves the page, takes its frames
+```
+
+Then open `http://localhost:8080` in the Quest Browser and enter VR. The page
+reaches the PC through `adb reverse`, so it loads from `localhost`, which
+WebXR accepts as a secure context. `quest_usb.sh --off` undoes the port maps
+and the proximity override. `teleop_node` is started by the cell (its
+`~/start_teleop` is the panel's TELEOP button).
+
+## `xr_bridge`
+
+- **One frame per XR frame** from the page (the protocol is in
+  [`fr3_teleop_bridge/protocol.py`](fr3_teleop_bridge/protocol.py)), stamped on
+  arrival and published as `XrInput` on `/teleop_bridge/xr_input`: the grip
+  pose, every button and axis, the XR session id, the frame counter and the
+  headset's frame time. A frame that fails any check is dropped whole.
+- **An echo per frame**, so the page times the round trip on its own clock
+  and reports it back.
+- **`/teleop_bridge/link`** once a second: rate, gaps, frames lost before
+  the bridge, round trip and one-way estimate, rejected frames. These are the
+  numbers M1 asks for.
+- **Feedback to the hand:** `teleop_node`'s `~/feedback` events go to the
+  page, which plays them on the controller.
+- **Loopback only** (`host` 127.0.0.1) and **one page at a time**: a newer
+  page replaces the old one, which is told and closed.
+
+Parameters: `host`, `ws_port` (8765), `http_port` (8080), `web_dir` (the
+installed `web/`), `feedback_topic`. The ports must match `quest_usb.sh`
+(`PAGE_PORT`, `WS_PORT`). The installed `xr_bridge` is a copy, not a symlink:
+rebuild after editing `scripts/xr_bridge.py`. Tested with `websockets` 16.0;
+the handler also takes the extra argument that versions before 10.1 pass.
+
+## `teleop_node`
+
+- **Idle until asked.** It publishes nothing until `~/start_teleop`.
+- **Calibration first.** Drag the controller about 20 cm along the robot's
+  +X, then about 20 cm to its left and up. The first drag finds the headset's
+  yaw; the second checks it, and catches a mirrored axis.
+- **Clutch.** While the grip is held, the target is the last pose sent plus
+  the hand's motion since the press, scaled by `teleop_scale`.
+- **Holds by itself** on stale, late, resent or hidden input, a tracking
+  jump, a lost controller, a recentre or a new XR session (both mean
+  calibrate again), a stale robot state, or a joint near its stop. After a
+  fault, release the grip before squeezing again.
+- **Clamps** the target to 60 mm ahead of the arm, and to the workspace box
+  and floor.
+- **Stops by itself** and restores the gains on buzz, when the controller
+  leaves ACTIVE, and on shutdown.
+- **`~/feedback`** carries each event for the operator's hand, and
+  **`~/status`** carries the state for the panel.
+
+Every `teleop_*` key, and the shared floor and joint limits, come from
+`fr3_cell/config/fr3_params.yaml`; a missing or out-of-range value stops the
+node with its name.
+
+## Tests
+
+- `test/test_teleop_law.cpp`: the law (frames, calibration, clutch, input
+  checks, clamps, events).
+- `test/test_bridge_protocol.py`: frame parsing and the link numbers.
+- `test/bridge_smoke.py`: a scripted page through the real `xr_bridge` into
+  the real `teleop_node` (DDS domain 89).
+- `test/teleop_smoke.py`: the real `teleop_node` in a fake cell with a fake
+  headset (DDS domain 86).
+
+All run in `colcon test` and `run_tests.sh`; none touches a robot.

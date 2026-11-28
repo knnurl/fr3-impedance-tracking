@@ -208,6 +208,7 @@ so it cannot see or command a live cell whatever the shell has sourced:
 | 88 | the mock cell and a `--mock` panel (`fr3_cell/cell/isolate.py`), `mock_smoke.py`, the panel's recorder test, and the offline replay tools `replay_eval.py` and `loop_replay.py` |
 | 87 | `fr3_cell/sim/tracking_smoke.py` (the real `tracking_node` in a fake cell) |
 | 86 | `fr3_teleop/test/teleop_smoke.py` (the real `teleop_node` in a fake cell, with a fake headset) |
+| 89 | `fr3_teleop/test/bridge_smoke.py` (the real `xr_bridge` fed by a scripted page, into the real `teleop_node`) |
 
 ## Files written
 
