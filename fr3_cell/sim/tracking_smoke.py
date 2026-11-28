@@ -73,7 +73,7 @@ import rclpy  # noqa: E402
 import yaml  # noqa: E402
 from controller_manager_msgs.msg import ControllerState  # noqa: E402
 from controller_manager_msgs.srv import ListControllers  # noqa: E402
-from diagnostic_msgs.msg import DiagnosticStatus  # noqa: E402
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue  # noqa: E402
 from franka_msgs.msg import FrankaRobotState  # noqa: E402
 from geometry_msgs.msg import PoseStamped, TransformStamped  # noqa: E402
 from rcl_interfaces.srv import SetParameters  # noqa: E402
@@ -255,6 +255,11 @@ class Operator(Node):
                                  self._status, latched)
         self.start = self.create_client(Trigger, '/tracking_node/start_tracking')
         self.stop = self.create_client(Trigger, '/tracking_node/stop_tracking')
+        # teleop_node's latched status, as it publishes it mid-session.
+        params = yaml.safe_load(open(os.path.join(PKG, 'config', 'fr3_params.yaml')))
+        self.teleop_pub = self.create_publisher(
+            DiagnosticStatus, params['/**']['ros__parameters']['tracking_teleop_status_topic'],
+            latched)
         self.params = self.create_client(SetParameters, '/tracking_node/set_parameters')
 
     def _status(self, msg):
@@ -317,6 +322,17 @@ def main():
               and wait_for(lambda: op.state()[0] == 'idle', 10))
         check('node up and idle', up, str(op.state()))
         time.sleep(1.5)                    # let TF and robot state settle
+
+        # One writer: no TRACK while TELEOP runs. A status left behind by a
+        # teleop_node that has died (its topic has no publisher) does not count.
+        op.teleop_pub.publish(DiagnosticStatus(values=[KeyValue(key='state', value='engaged')]))
+        time.sleep(0.5)
+        r = call(op.start)
+        check('START refused while TELEOP runs',
+              r is not None and not r.success and 'TELEOP is running' in r.message,
+              r.message if r else 'no reply')
+        op.destroy_publisher(op.teleop_pub)
+        time.sleep(1.0)
 
         r = call(op.start)
         check('START succeeds', bool(r and r.success), r.message if r else 'no reply')

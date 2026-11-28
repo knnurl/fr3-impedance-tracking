@@ -19,14 +19,24 @@
     python3 fr3_teleop/test/teleop_smoke.py --gdb    # backtrace if the node dies
 
 It fakes everything teleop_node talks to: the controller manager, the
-impedance controller's parameters and transition events, an arm that
-follows the equilibrium at the controller's slew (as the real one does in
-free space), the robot state, and a headset publishing XrInput at 72 Hz from
-a yaw the node has to calibrate out. It drives START, calibration, the
-clutch, and every fault the build plan's M4 names (a frozen pose, dropped
-messages, a burst after a stall, a jumped pose, an unplugged cable), plus a
-lost controller, a recentre, the lead and box clamps, a joint-limit veto, a
-stale robot state, a buzz, the controller leaving ACTIVE and STOP.
+impedance controller's parameters and transition events, the robot state,
+TRACK's and GRIP's status, and a headset publishing XrInput at 72 Hz from a
+yaw the node has to calibrate out. The fake arm is the controller's own
+equilibrium slewing at the controller's slew, followed through the spring
+with Coulomb friction: it rests up to F/k short (6.5 N breakaway), as the
+FR3 does. It has no spring lag or overshoot, so its coast numbers are the
+node's decisions plus friction, not the real arm's stopping distance.
+
+It drives START (and its refusals: no input, a held grip, gains too soft
+for friction, TRACK or GRIP running), calibration, the clutch, and every
+fault the build plan's M4 names (a frozen pose, dropped messages, a burst
+after a stall, a jumped pose, an unplugged cable), plus a lost controller,
+a hidden session, a recentre, a new XR session, the lead and box clamps, a
+joint-limit veto, a stale robot state, TRACK starting mid-session, a buzz,
+the controller leaving ACTIVE and STOP. Faults that must hold are injected
+while the arm slides with the target ~60 mm ahead, and judged by the arm:
+one hold where it is, then silence, and a bounded coast. Every equilibrium
+published is checked for the base frame and the orientation START set.
 
 ISOLATED: it always runs on ROS_DOMAIN_ID 86 with a loopback-only DDS config
 of its own, re-executing itself if started anywhere else, so it cannot see
@@ -74,7 +84,7 @@ import rclpy  # noqa: E402
 import yaml  # noqa: E402
 from controller_manager_msgs.msg import ControllerState  # noqa: E402
 from controller_manager_msgs.srv import ListControllers  # noqa: E402
-from diagnostic_msgs.msg import DiagnosticStatus  # noqa: E402
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue  # noqa: E402
 from fr3_teleop.msg import TeleopFeedback, XrInput  # noqa: E402
 from franka_msgs.msg import FrankaRobotState  # noqa: E402
 from geometry_msgs.msg import PoseStamped  # noqa: E402
@@ -88,7 +98,11 @@ from std_srvs.srv import Trigger  # noqa: E402
 
 IMP = 'cartesian_impedance_stroke_controller'
 PARAMS = yaml.safe_load(open(PARAMS_YAML))['/**']['ros__parameters']
-OPERATOR_GAINS = [150.0, 150.0, 800.0]       # what the panel's HOLD leaves
+OPERATOR_GAINS = [150.0, 150.0, 800.0]       # the controller's own defaults: too soft for teleop
+COMMISSION = [300.0, 300.0, 800.0]           # the panel's commission preset
+FRICTION_N = 6.5                             # the fake arm's breakaway at the TCP, N
+BASE = PARAMS['BASE_FRAME_ID']
+TOOL_DOWN = (1.0, 0.0, 0.0, 0.0)             # x, y, z, w: the tool pointing down
 OPERATOR_SLEW = 0.05                         # what the fake controller starts with
 OPERATOR_ZETA = 1.0                          # above the teleop cap on purpose
 TELEOP_SLEW = PARAMS['teleop_setpoint_slew_mps']
@@ -112,19 +126,30 @@ XR_FROM_BASE = (rz(-YAW) @ R_AXES).T
 HAND0 = np.array([0.1, 1.2, -0.3])           # somewhere in the XR space
 
 
+def quat_angle_deg(a, b):
+    return math.degrees(2.0 * math.acos(min(1.0, abs(float(np.dot(a, b))))))
+
+
 class Cell(Node):
-    """The arm, following the equilibrium at the controller's slew, and its state."""
+    """The arm and its state. The controller slews its own equilibrium (xd)
+    toward the published target; the arm follows xd through the spring and
+    sticks until the spring pulls harder than the breakaway, so it rests up
+    to F/k short along each axis. The tool points down, so the tool-frame
+    stiffness axes lie along the base axes."""
 
     def __init__(self, ctl):
         super().__init__('fake_cell')
         self.ctl = ctl
         self.lock = threading.Lock()
         self.ee = np.array([0.45, 0.0, 0.35])
-        self.quat = [1.0, 0.0, 0.0, 0.0]         # x, y, z, w: tool pointing down
+        self.xd = self.ee.copy()                 # the controller's slewed equilibrium
+        self.quat = list(TOOL_DOWN)
         self.eq = None
         self.eq_count = 0
+        self.eq_log = []                         # (t, target, quat, frame_id, arm at arrival)
         self.max_lead = 0.0                      # largest |eq - arm| seen on arrival
         self.state_on = True
+        self.nan_pose = False                    # report a non-finite position
         self.buzz_nm = 0.0
         self.t_last = time.monotonic()
         self.q = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]   # FR3 ready pose
@@ -137,22 +162,30 @@ class Cell(Node):
         self.create_timer(0.01, self._arm)
 
     def _eq(self, msg):
-        p = msg.pose.position
+        p, o = msg.pose.position, msg.pose.orientation
         with self.lock:
             self.eq = np.array([p.x, p.y, p.z])
             self.eq_count += 1
             self.max_lead = max(self.max_lead, float(np.linalg.norm(self.eq - self.ee)))
+            self.eq_log.append((time.monotonic(), self.eq.copy(), (o.x, o.y, o.z, o.w),
+                                msg.header.frame_id, self.ee.copy()))
 
     def _arm(self):
         slew = self.ctl.slew()
+        k = self.ctl.k_pos()
         now = time.monotonic()
         with self.lock:
             dt, self.t_last = now - self.t_last, now
             if self.eq is not None:
-                d = self.eq - self.ee
+                d = self.eq - self.xd
                 n = np.linalg.norm(d)
                 step = slew * dt        # by elapsed time: a late callback catches up
-                self.ee = self.eq.copy() if n <= step else self.ee + d * (step / n)
+                self.xd = self.eq.copy() if n <= step else self.xd + d * (step / n)
+            for i in range(3):
+                band = FRICTION_N / k[i]
+                gap = self.xd[i] - self.ee[i]
+                if abs(gap) > band:
+                    self.ee[i] = self.xd[i] - math.copysign(band, gap)
             ee, on = self.ee.copy(), self.state_on
             q, dq = list(self.q), list(self.dq)
         if not on:
@@ -162,6 +195,8 @@ class Cell(Node):
         state.o_t_ee.header.frame_id = 'fr3_link0'
         state.o_t_ee.pose.position.x, state.o_t_ee.pose.position.y, \
             state.o_t_ee.pose.position.z = map(float, ee)
+        if self.nan_pose:
+            state.o_t_ee.pose.position.x = math.nan
         o = state.o_t_ee.pose.orientation
         o.x, o.y, o.z, o.w = self.quat
         tau = [0.2, -21.0, 0.4, 14.0, 0.6, 2.1, 0.1]
@@ -178,6 +213,14 @@ class Cell(Node):
     def eqs(self):
         with self.lock:
             return self.eq_count
+
+    def target(self):
+        with self.lock:
+            return None if self.eq is None else self.eq.copy()
+
+    def log_since(self, n):
+        with self.lock:
+            return self.eq_log[n:]
 
 
 class Controller(Node):
@@ -224,6 +267,7 @@ class Headset(Node):
         super().__init__('fake_headset')
         self.lock = threading.Lock()
         self.hand = HAND0.copy()
+        self.offset = np.zeros(3)                # a tracking shift on top of the hand
         self.squeeze = False
         self.presses = 0
         self.tracked = True
@@ -262,7 +306,7 @@ class Headset(Node):
                 msg = self.last                    # same seq, restamped by the bridge
                 msg.header.stamp = self.get_clock().now().to_msg()
             else:
-                msg = self._msg(self.hand, self.squeeze)
+                msg = self._msg(self.hand + self.offset, self.squeeze)
             self.last = msg
         self.pub.publish(msg)
 
@@ -289,6 +333,10 @@ class Operator(Node):
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(DiagnosticStatus, '/teleop_node/status', self._status, latched)
+        self.track_pub = self.create_publisher(
+            DiagnosticStatus, PARAMS['teleop_track_status_topic'], latched)
+        self.grip_pub = self.create_publisher(
+            DiagnosticStatus, PARAMS['teleop_grip_status_topic'], latched)
         self.start = self.create_client(Trigger, '/teleop_node/start_teleop')
         self.stop = self.create_client(Trigger, '/teleop_node/stop_teleop')
         self.params = self.create_client(SetParameters, '/teleop_node/set_parameters')
@@ -299,6 +347,10 @@ class Operator(Node):
 
     def state(self):
         return self.status.get('state'), self.status.get('reason', '')
+
+    def other(self, pub, state):
+        """TRACK's or GRIP's latched ~/status, as those nodes publish it."""
+        pub.publish(DiagnosticStatus(values=[KeyValue(key='state', value=state)]))
 
 
 def main():
@@ -376,9 +428,61 @@ def main():
         time.sleep(seconds)
         return np.linalg.norm(cell.pos() - p0) < tol, np.linalg.norm(cell.pos() - p0)
 
+    def band(axis):
+        """How far friction leaves the arm short along a base axis, m."""
+        return FRICTION_N / ctl.k_pos()[axis]
+
+    def rests_near_target():
+        gap = cell.target() - cell.pos()
+        return all(abs(gap[i]) <= band(i) + 0.001 for i in range(3)), gap
+
+    def set_gains(k):
+        ctl.set_parameters([Parameter('k_pos_tool', value=list(k))])
+
+    def regrab():
+        grip(False)
+        grip(True)
+        return wait_for(lambda: mode() == 'engaged', 1)
+
+    direction = [1.0]
+
+    def mid_move_fault(name, inject, detect, bound_m, clear, after_mode='ready'):
+        """The hand races (0.5 m/s, a 0.25 m/s target against the 0.1 m/s
+        slew), so the arm slides with the target ~60 mm ahead when the fault
+        lands. Judged by the arm: the last equilibrium after the fault is a
+        hold where the arm was, nothing follows it, and the arm stops within
+        bound_m of where it was when the fault landed."""
+        direction[0] = -direction[0]             # back and forth, to stay in the box
+        mover = threading.Thread(target=move, args=([0.0, 0.3 * direction[0], 0.0], 0.6))
+        mover.start()
+        time.sleep(0.4)
+        lead = float(np.linalg.norm(cell.target() - cell.pos()))
+        p0, n0 = cell.pos(), cell.eqs()
+        inject()
+        seen = wait_for(detect, 1.0)
+        mover.join()
+        time.sleep(0.7)
+        log = cell.log_since(n0)
+        coast = float(np.linalg.norm(cell.pos() - p0))
+        last = log[-1] if log else None
+        hold = last is not None and float(np.linalg.norm(last[1] - last[4])) < 0.003
+        quiet = last is not None and time.monotonic() - last[0] > 0.5
+        check(f'{name} mid-move: one hold where the arm was, then silence, coast within '
+              f'{bound_m * 1000:.0f} mm',
+              seen and lead > 0.045 and hold and quiet and coast <= bound_m
+              and mode() == after_mode,
+              f'lead {lead * 1000:.0f} mm at the fault, coast {coast * 1000:.1f} mm, '
+              f'hold {hold}, silent {quiet}, {len(log)} msgs, {op.state()}')
+        clear()
+
+    tick_bound = 0.006                           # one frame and one tick at the slew, plus slack
+    stale_bound = TELEOP_SLEW * PARAMS['teleop_input_timeout_s'] + 0.010
+
     try:
         up = op.start.wait_for_service(timeout_sec=30) and wait_for(lambda: mode() == 'idle', 10)
         check('node up and idle', up, str(op.state()))
+        op.other(op.track_pub, 'idle')
+        op.other(op.grip_pub, 'idle')
         time.sleep(1.0)
 
         r = call(op.start)
@@ -399,11 +503,44 @@ def main():
         wait_for(fut.done, 5)
         check('the panel box is set', fut.done() and fut.result().results[0].successful)
 
+        # Gains friction would stall: the controller's own 150 N/m leaves the
+        # arm ~43 mm short, over half the 60 mm lead cap.
+        r = call(op.start)
+        check('START refused at gains too soft for friction',
+              r is not None and not r.success and 'too soft' in r.message
+              and 'commission' in r.message, r.message if r else 'no reply')
+        set_gains(COMMISSION)
+
+        # One writer: not while TRACK runs or a grip sequence does.
+        op.other(op.track_pub, 'tracking')
+        time.sleep(0.3)
+        r = call(op.start)
+        check('START refused while TRACK runs',
+              r is not None and not r.success and 'TRACK is running' in r.message,
+              r.message if r else 'no reply')
+        op.other(op.track_pub, 'idle')
+        op.other(op.grip_pub, 'busy')
+        time.sleep(0.3)
+        r = call(op.start)
+        check('START refused while a grip sequence runs',
+              r is not None and not r.success and 'GRIP is running' in r.message,
+              r.message if r else 'no reply')
+        op.other(op.grip_pub, 'idle')
+        cell.nan_pose = True
+        time.sleep(0.3)
+        r = call(op.start)
+        check('START refused on a non-finite measured pose',
+              r is not None and not r.success and 'not finite' in r.message,
+              r.message if r else 'no reply')
+        cell.nan_pose = False
+        time.sleep(0.3)
+        check('nothing published before the first START', cell.eqs() == 0, f'{cell.eqs()} msgs')
+
         r = call(op.start)
         check('START succeeds', bool(r and r.success), r.message if r else 'no reply')
         check('teleop slew applied', abs(ctl.slew() - TELEOP_SLEW) < 1e-9, str(ctl.slew()))
         check('operator zeta capped at 0.5', abs(ctl.zeta() - 0.5) < 1e-9, str(ctl.zeta()))
-        check('operator stiffness kept', ctl.k_pos() == OPERATOR_GAINS, str(ctl.k_pos()))
+        check('operator stiffness kept', ctl.k_pos() == COMMISSION, str(ctl.k_pos()))
         check('status calibrate_x', wait_for(lambda: mode() == 'calibrate_x', 2), str(op.state()))
 
         # Calibration never moves the arm.
@@ -415,28 +552,34 @@ def main():
         check('the headset yaw is calibrated out', abs(yaw - math.degrees(YAW)) < 1.0,
               f'{yaw:.1f} deg, true {math.degrees(YAW):.1f}')
 
-        # The clutch: hand motion in the room is scaled arm motion, same direction.
-        p0 = cell.pos()
+        # The clutch: hand motion in the room is scaled target motion, same
+        # direction, and the arm rests within friction of the target.
+        e0 = cell.target()
         grip(True)
         check('a press engages', wait_for(lambda: mode() == 'engaged', 1), str(op.state()))
         move([0.08, 0.0, 0.0], 1.0)
         time.sleep(1.0)
-        d = cell.pos() - p0
-        check('80 mm of hand along +X is 40 mm of arm along +X',
-              abs(d[0] - 0.08 * SCALE) < 0.003 and abs(d[1]) < 0.002 and abs(d[2]) < 0.002,
+        d = cell.target() - e0
+        check('80 mm of hand along +X is a 40 mm target along +X',
+              abs(d[0] - 0.08 * SCALE) < 0.002 and abs(d[1]) < 0.002 and abs(d[2]) < 0.002,
               f'{d * 1000} mm')
+        ok, gap = rests_near_target()
+        check(f'and the arm rests within friction of it ({band(0) * 1000:.1f} mm at k_xy)', ok,
+              f'gap {gap * 1000} mm')
         move([0.0, 0.0, 0.06], 0.6)
         time.sleep(1.0)
-        d2 = cell.pos() - p0
-        check('and up is up', abs(d2[2] - 0.06 * SCALE) < 0.003, f'{d2 * 1000} mm')
+        d2 = cell.target() - e0
+        check('and up is up', abs(d2[2] - 0.06 * SCALE) < 0.002, f'{d2 * 1000} mm')
 
         # Release mid-motion: the arm stops where it is, it does not coast to the target.
+        # 0.2 m/s of target, twice the slew, long enough that the arm slides.
         p0 = cell.pos()
-        move([0.0, 0.08, 0.0], 0.2)              # 0.2 m/s of target, twice the slew
+        move([0.0, 0.16, 0.0], 0.4)
         grip(False)
         lag = np.linalg.norm(cell.pos() - p0)
         ok, drift = still()
-        check('release mid-move holds where the arm is', ok and mode() == 'ready',
+        check('release mid-move holds where the arm is',
+              ok and mode() == 'ready' and lag > 0.005,
               f'drift {drift * 1000:.1f} mm after release, {lag * 1000:.0f} mm moved')
 
         # Re-grab with the hand somewhere else: no jump.
@@ -446,26 +589,93 @@ def main():
         check('re-grab elsewhere never jumps', ok and mode() == 'engaged',
               f'{drift * 1000:.1f} mm')
 
-        # A frozen pose / unplugged cable: frames stop while the hand moves.
-        mover = threading.Thread(target=move, args=([0.0, 0.10, 0.0], 0.5))
-        mover.start()
-        time.sleep(0.15)
-        hs.on = False
-        stale = wait_for(lambda: 'stale' in op.state()[1], 1.0)
-        mover.join()
-        ok, drift = still()
-        check('frames stop: hold, fault, clutch dropped',
-              stale and mode() == 'ready' and op.level == DiagnosticStatus.WARN and ok,
-              f'{op.state()}, drift {drift * 1000:.1f} mm')
+        # The arm settles 3 deg off START's orientation. Holds must keep
+        # START's, or the wrist ratchets one clutch cycle at a time.
+        with cell.lock:
+            cell.quat = [math.sin(math.radians(91.5)), 0.0, 0.0, math.cos(math.radians(91.5))]
+        n0 = cell.eqs()
+        for _ in range(3):
+            move([0.0, 0.02, 0.0], 0.2)
+            grip(False)
+            grip(True)
+        time.sleep(0.3)
+        worst = max((quat_angle_deg(e[2], TOOL_DOWN) for e in cell.log_since(n0)), default=99.0)
+        check("holds keep START's orientation, not the arm's 3 deg tilt", worst < 0.1,
+              f'worst {worst:.2f} deg over {cell.eqs() - n0} msgs')
+        with cell.lock:
+            cell.quat = list(TOOL_DOWN)
 
-        # The burst after the stall: the backlog arrives at once, grip still held.
+        # Faults that must hold, each injected mid-move.
+        def stop_frames():
+            hs.on = False
+
+        def resume_frames():
+            hs.on = True
+            time.sleep(0.2)
+            regrab()
+
+        mid_move_fault('frames stop', stop_frames, lambda: 'stale' in op.state()[1],
+                       stale_bound, resume_frames)
+
+        def jump():
+            with hs.lock:
+                hs.offset = hs.offset + XR_FROM_BASE @ np.array([0.0, 0.3, 0.0])
+
+        mid_move_fault('a jumped pose', jump, lambda: 'jumped' in op.state()[1], tick_bound,
+                       regrab)
+
+        def lose():
+            hs.tracked = False
+
+        def find():
+            hs.tracked = True
+            regrab()
+
+        mid_move_fault('a lost controller', lose, lambda: 'not tracked' in op.state()[1],
+                       tick_bound, find)
+
+        def hide():
+            with hs.lock:
+                hs.visibility = 'visible-blurred'
+
+        def show():
+            with hs.lock:
+                hs.visibility = 'visible'
+            regrab()
+
+        mid_move_fault('a hidden XR session', hide, lambda: 'not showing' in op.state()[1],
+                       tick_bound, show)
+
+        def stop_joint():
+            with cell.lock:
+                cell.q[1], cell.dq[1] = -1.70, -0.10
+
+        def clear_joint():
+            with cell.lock:
+                cell.q[1], cell.dq[1] = -0.785, 0.0
+
+        mid_move_fault('a joint at its stop', stop_joint, lambda: 'J2' in op.state()[1],
+                       tick_bound, clear_joint, after_mode='engaged')
+        time.sleep(1.5)            # the hand moved on while vetoed: let the arm catch up first
+        e0 = cell.target()
+        move([0.0, 0.0, 0.02], 0.2)
+        time.sleep(0.5)
+        check('it drives again once the joint is clear, still engaged',
+              abs(cell.target()[2] - e0[2] - 0.01) < 0.002 and op.level == DiagnosticStatus.OK
+              and mode() == 'engaged',
+              f'{(cell.target()[2] - e0[2]) * 1000:.1f} mm, {op.state()}')
+
+        # The burst after a stall: the backlog arrives at once, grip still held.
+        hs.on = False
+        wait_for(lambda: 'stale' in op.state()[1], 1.0)
         n0, p0 = cell.eqs(), cell.pos()
         with hs.lock:
             start = hs.hand.copy()
-        path = [start + XR_FROM_BASE @ np.array([0.0, 0.01 * i, 0.0]) for i in range(1, 16)]
+        path = [start + hs.offset + XR_FROM_BASE @ np.array([0.0, 0.01 * i, 0.0])
+                for i in range(1, 16)]
         hs.burst(path, True)
         with hs.lock:
-            hs.hand = path[-1]
+            hs.hand = path[-1] - hs.offset
         hs.on = True
         time.sleep(0.5)
         check('a burst of old poses after a stall moves nothing',
@@ -517,78 +727,44 @@ def main():
         check('a continuing stall is one fault event, not one per tick', faults == 1,
               f'{faults} FAULT events')
         hs.resend = False
-        grip(False)
-        grip(True)
-
-        # The session hidden behind a system menu: frames keep coming, but
-        # nobody is looking at them.
-        with hs.lock:
-            hs.visibility = 'visible-blurred'
-        hidden = wait_for(lambda: 'not showing' in op.state()[1], 1.0)
-        check('a hidden XR session holds', hidden and mode() == 'ready', str(op.state()))
-        with hs.lock:
-            hs.visibility = 'visible'
-        grip(False)
-        grip(True)
-
-        # A jumped pose: tracking relocalises 300 mm in one frame.
-        with hs.lock:
-            hs.hand = hs.hand + XR_FROM_BASE @ np.array([0.0, 0.3, 0.0])
-        jumped = wait_for(lambda: 'jumped' in op.state()[1], 1.0)
-        ok, drift = still()
-        check('a jumped pose holds and drops the clutch', jumped and mode() == 'ready' and ok,
-              f'{op.state()}, drift {drift * 1000:.1f} mm')
-        grip(False)
-        grip(True)
-
-        # The controller leaves the cameras' view.
-        hs.tracked = False
-        lost = wait_for(lambda: 'not tracked' in op.state()[1], 1.0)
-        check('a lost controller holds', lost and mode() == 'ready', str(op.state()))
-        hs.tracked = True
-        grip(False)
-        grip(True)
+        regrab()
 
         # The lead cap: the hand races ahead of a slew-limited arm.
-        p0 = cell.pos()
+        e0 = cell.target()
         with cell.lock:
             cell.max_lead = 0.0
         move([0.0, -0.4, 0.0], 0.4)              # 1 m/s of hand: 0.5 m/s of target
         time.sleep(3.0)
-        d = cell.pos() - p0
+        d = cell.target() - e0
         # Judged by the arm on every equilibrium it receives, not by the node's
         # own status. 1 mm of slack: the arm moves between the node's read and here.
         check('the target never leads the arm by more than 60 mm',
               45.0 < cell.max_lead * 1000 <= 61.0, f'max lead {cell.max_lead * 1000:.1f} mm')
-        check('and the arm still ends where the hand says',
-              abs(d[1] - (-0.4 * SCALE)) < 0.003, f'{d[1] * 1000:.1f} mm in y')
+        ok, gap = rests_near_target()
+        check('and the target still ends where the hand says, the arm within friction of it',
+              abs(d[1] - (-0.4 * SCALE)) < 0.002 and ok,
+              f'{d[1] * 1000:.1f} mm in y, gap {gap * 1000} mm')
 
-        # The box: the panel's x max is 0.55 m.
+        # The box: the panel's x max is 0.55 m. Backing off the wall moves the
+        # target at once: what the box cut is not kept in the mapping.
+        # The reason shows only while the hand pushes past the wall (the cut
+        # moves the anchor), so judge the published target and the clamp event.
+        clamps0 = op.events.count(TeleopFeedback.CLAMP_ON)
         move([0.3, 0.0, 0.0], 0.6)
-        boxed = wait_for(lambda: 'workspace box' in op.state()[1], 2.0)
+        boxed = op.events.count(TeleopFeedback.CLAMP_ON) > clamps0
         time.sleep(1.5)
-        x = cell.pos()[0]
-        check('the box clamps the target and the arm slides along it',
-              boxed and BOX_X[1] - 0.002 < x <= BOX_X[1] + 1e-6, f'x {x:.4f} m, {op.state()}')
-        move([-0.3, 0.0, 0.0], 0.6)
+        x_eq = cell.target()[0]
+        check('the box holds the target at the wall, the arm within friction of it',
+              boxed and abs(x_eq - BOX_X[1]) < 1e-6
+              and BOX_X[1] - cell.pos()[0] <= band(0) + 0.001,
+              f'target x {x_eq:.4f} m, arm x {cell.pos()[0]:.4f} m, {op.state()}')
+        move([-0.04, 0.0, 0.0], 0.3)
+        time.sleep(0.3)
+        check('40 mm of hand back off the wall moves the target 20 mm back at once',
+              abs(cell.target()[0] - (BOX_X[1] - 0.04 * SCALE)) < 0.002,
+              f'target x {cell.target()[0]:.4f} m')
+        move([-0.26, 0.0, 0.0], 0.6)
         time.sleep(1.0)
-
-        # A joint drifting into its end stop: hold once, stay engaged, let go when clear.
-        with cell.lock:
-            cell.q[1], cell.dq[1] = -1.70, -0.10
-        move([0.0, 0.0, 0.02], 0.2)
-        vetoed = wait_for(lambda: 'J2' in op.state()[1], 1.0)
-        ok, drift = still()
-        check('a joint at its stop holds and stays engaged',
-              vetoed and mode() == 'engaged' and ok, f'{op.state()}, drift {drift * 1000:.1f} mm')
-        with cell.lock:
-            cell.q[1], cell.dq[1] = -0.785, 0.0
-        p0 = cell.pos()
-        move([0.0, 0.0, 0.02], 0.2)
-        time.sleep(0.5)
-        check('it drives again once the joint is clear',
-              cell.pos()[2] - p0[2] > 0.005 and op.level == DiagnosticStatus.OK,
-              f'{(cell.pos()[2] - p0[2]) * 1000:.1f} mm, {op.state()}')
 
         # A stale robot state: nothing can be published, the clutch drops.
         n0 = cell.eqs()
@@ -602,14 +778,15 @@ def main():
         check('a stale robot state publishes nothing and drops the clutch',
               lost and cell.eqs() == n1 and mode() == 'ready',
               f'{cell.eqs() - n0} msgs, {op.state()}')
-        grip(False)
-        grip(True)
+        regrab()
 
-        # A recentre: hold, and the yaw must be found again.
-        hs.resets += 1
-        recentred = wait_for(lambda: mode() == 'calibrate_x', 1.0)
-        check('a recentre holds and asks for calibration', recentred and 'recentred' in
-              op.state()[1], str(op.state()))
+        # A recentre, mid-move: hold, and the yaw must be found again.
+        def recentre():
+            hs.resets += 1
+
+        mid_move_fault('a recentre', recentre, lambda: mode() == 'calibrate_x', tick_bound,
+                       lambda: None, after_mode='calibrate_x')
+        check('the recentre asks for calibration', 'recentred' in op.state()[1], str(op.state()))
         grip(False)
         check('recalibration works', calibrate(), str(op.state()))
 
@@ -623,6 +800,32 @@ def main():
               renewed and 'new headset session' in op.state()[1], str(op.state()))
         grip(False)
         check('and calibrates again', calibrate(), str(op.state()))
+
+        # TRACK started from the command line mid-session: teleop stops at
+        # once, publishes nothing more, and leaves the gains to TRACK.
+        grip(True)
+        wait_for(lambda: mode() == 'engaged', 1)
+        n0 = cell.eqs()
+        op.other(op.track_pub, 'tracking')
+        yielded = wait_for(lambda: mode() == 'idle' and 'TRACK is running' in op.state()[1], 2)
+        time.sleep(0.2)
+        n1 = cell.eqs()
+        move([0.0, 0.05, 0.0], 0.3)
+        time.sleep(0.3)
+        check('TRACK starting mid-session stops teleop, which then publishes nothing',
+              yielded and cell.eqs() == n1 and op.level == DiagnosticStatus.ERROR,
+              f'{cell.eqs() - n1} msgs after, {op.state()}')
+        check('and leaves the gains to TRACK', abs(ctl.slew() - TELEOP_SLEW) < 1e-9,
+              f'slew {ctl.slew()}')
+        # TRACK stops and restores; teleop may start again.
+        op.other(op.track_pub, 'idle')
+        ctl.set_parameters([Parameter('setpoint_slew_mps', value=OPERATOR_SLEW),
+                            Parameter('damping_ratio', value=OPERATOR_ZETA)])
+        grip(False)
+        time.sleep(0.3)
+        r = call(op.start)
+        check('START after TRACK stopped', bool(r and r.success), r.message if r else 'no reply')
+        check('and calibrates', calibrate(), str(op.state()))
 
         # The controller leaves ACTIVE: teleop ends by itself and restores.
         cell.transition_pub.publish(TransitionEvent(goal_state=State(
@@ -645,23 +848,78 @@ def main():
         check('and restores the gains',
               wait_for(lambda: abs(ctl.slew() - OPERATOR_SLEW) < 1e-9, 3), str(ctl.slew()))
         cell.buzz_nm = 0.0
-        time.sleep(0.5)                          # let the buzz meter decay
+        # A leftover buzz would stop the next session by itself, and the STOP
+        # checks below would pass with STOP broken.
+        decayed = wait_for(lambda: float(op.status.get('buzz_nm', 'nan'))
+                           < PARAMS['teleop_buzz_stop_nm'] / 4, 5)
+        check('the buzz meter decays before the next START', decayed,
+              op.status.get('buzz_nm', '?'))
 
-        # STOP, as STOP NOW and END TELEOP call it.
+        # STOP during START's settle: nothing half-started is left behind.
         wait_for(lambda: mode() == 'idle', 3)
+        fut = op.start.call_async(Trigger.Request())
+        time.sleep(0.4)
+        r = call(op.stop)
+        wait_for(fut.done, 10)
+        rs = fut.result() if fut.done() else None
+        check('STOP during START: START says so, gains unchanged, idle',
+              rs is not None and not rs.success and 'stopped during start' in rs.message
+              and abs(ctl.slew() - OPERATOR_SLEW) < 1e-9
+              and wait_for(lambda: mode() == 'idle', 2),
+              f'{rs.message if rs else "no reply"}, slew {ctl.slew()}, {op.state()}')
+
+        # STOP, as STOP NOW and END TELEOP call it, with the arm moving.
         r = call(op.start)
         check('START once more', bool(r and r.success), r.message if r else 'no reply')
+        check('and calibrates', calibrate(), str(op.state()))
+        grip(True)
+        wait_for(lambda: mode() == 'engaged', 1)
+        mover = threading.Thread(target=move, args=([0.0, 0.2, 0.0], 0.6))
+        mover.start()
+        time.sleep(0.3)
+        was = mode()
         r = call(op.stop)
-        check('STOP succeeds', bool(r and r.success), r.message if r else 'no reply')
+        check('STOP mid-move: the session was running and its gains are restored',
+              was == 'engaged' and r is not None and r.success
+              and r.message == 'teleop stopped, gains restored',
+              f'was {was}, {r.message if r else "no reply"}')
+        n1 = cell.eqs()
+        mover.join()
+        time.sleep(0.5)
+        check('nothing published after STOP while the hand moves on', cell.eqs() == n1,
+              f'{cell.eqs() - n1} msgs')
         check('slew and damping restored',
               abs(ctl.slew() - OPERATOR_SLEW) < 1e-9 and abs(ctl.zeta() - OPERATOR_ZETA) < 1e-9,
               f'slew {ctl.slew()}, zeta {ctl.zeta()}')
         check('status idle', wait_for(lambda: mode() == 'idle', 2), str(op.state()))
+        r = call(op.stop)
+        check('a second STOP says nothing was running',
+              r is not None and r.success and r.message == 'teleop was not running',
+              r.message if r else 'no reply')
+
+        # A status left by a TRACK that has since died (no publisher on its
+        # topic) must not lock TELEOP out.
+        grip(False)
+        op.other(op.track_pub, 'tracking')
+        time.sleep(0.3)
+        op.destroy_publisher(op.track_pub)
+        time.sleep(1.0)
+        r = call(op.start)
+        check("a dead TRACK's leftover status does not block START",
+              bool(r and r.success), r.message if r else 'no reply')
+        call(op.stop)
+
         wanted = {TeleopFeedback.STARTED, TeleopFeedback.DRAG_ACCEPTED, TeleopFeedback.CALIBRATED,
                   TeleopFeedback.ENGAGED, TeleopFeedback.RELEASED, TeleopFeedback.FAULT,
                   TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF, TeleopFeedback.STOPPED}
         check('feedback reports every kind of event the run produced',
               wanted <= set(op.events), f'missing {sorted(wanted - set(op.events))}')
+        log = cell.log_since(0)
+        frames = {e[3] for e in log}
+        worst = max((quat_angle_deg(e[2], TOOL_DOWN) for e in log), default=0.0)
+        check(f'every equilibrium is in {BASE} with the tool still pointing down',
+              frames == {BASE} and worst < 0.5,
+              f'{len(log)} msgs, frames {frames}, worst {worst:.2f} deg')
         check('node alive throughout', node.poll() is None, f'exit code {node.poll()}')
     finally:
         if node.poll() is None:

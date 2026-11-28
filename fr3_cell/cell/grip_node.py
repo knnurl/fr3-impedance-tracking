@@ -180,6 +180,13 @@ class GripNode(Node):
         self.create_subscription(PoseStamped, self.p('grip_target_topic'), self._traw_cb,
                                  10, callback_group=cb)
         self.create_timer(0.2, self._update_target, callback_group=cb)
+        # TELEOP writes the same equilibrium: no grip or place while it runs
+        # (the panel locks them out of each other too; this covers a CLI call).
+        self._teleop_state = ''
+        self.create_subscription(
+            DiagnosticStatus, core.TELEOP_STATUS_TOPIC, self._teleop_cb,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL), callback_group=cb)
         imp = self.p('impedance_controller')
         self.get_params_cli = self.create_client(GetParameters, f'/{imp}/get_parameters',
                                                  callback_group=cb)
@@ -196,6 +203,19 @@ class GripNode(Node):
 
     def p(self, name):
         return self.get_parameter(name).value
+
+    def _teleop_cb(self, m):
+        for kv in m.values:
+            if kv.key == 'state':
+                self._teleop_state = kv.value
+
+    def teleop_running(self):
+        """teleop_node's state if it is in a session, else None. A status left
+        by a teleop_node that has since died does not count."""
+        state = self._teleop_state
+        if state in ('', 'idle') or self.count_publishers(core.TELEOP_STATUS_TOPIC) == 0:
+            return None
+        return state
 
     def _state_cb(self, m):
         ee = pose_of(m.o_t_ee.pose)
@@ -331,6 +351,12 @@ class GripNode(Node):
                 res.success, res.message = (
                     False, f'{name} not started - STOP NOW came just before it')
                 self.report('stopped', '', res.message, DiagnosticStatus.WARN)
+                return res
+            teleop = self.teleop_running()
+            if teleop is not None:
+                res.success, res.message = (
+                    False, f'{name} not started - TELEOP is running ({teleop}); stop it first')
+                self.report('failed', '', res.message, DiagnosticStatus.WARN)
                 return res
             self._stop.clear()
             self.last_eq = None

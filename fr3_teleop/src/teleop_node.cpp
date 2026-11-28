@@ -22,7 +22,7 @@
 //
 //   * THE OPERATOR. The node comes up idle and publishes NOTHING until
 //     ~/start_teleop, which only the panel calls. Every hold publishes the
-//     measured pose once, because a silent publisher lets the controller
+//     measured position once, because a silent publisher lets the controller
 //     keep slewing to the last target.
 //   * THREADING. ~/start_teleop blocks on the controller manager and the
 //     controller's parameter service, so the node is spun by a
@@ -33,6 +33,9 @@
 //     snapshot, including on Ctrl-C, as TRACK does. So a gain change made
 //     during TELEOP is undone at STOP, and the joint-limit veto keeps the
 //     stiffness read at START: the panel locks the gains while TELEOP runs.
+//     START refuses gains so soft that friction would stall the arm.
+//   * ONE WRITER. START refuses while TRACK or a grip sequence runs, and a
+//     session that finds one running stops at once (see yield_to).
 //
 // Subscriptions only store the latest message and its arrival; all work
 // happens in the timer - except the buzz meter, which must see every 1 kHz
@@ -44,6 +47,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -110,6 +114,8 @@ struct Params
     double calib_axis_tol_rad{0.35};
     double calib_rise_min_rad{0.35};
     double calib_rise_max_rad{1.22};
+    double friction_n{6.5};
+    std::string track_status_topic, grip_status_topic;
 };
 
 // The feedback message's code for a law event; 0 for none.
@@ -226,6 +232,26 @@ public:
             },
             transition_options);
 
+        // The other nodes that write the equilibrium. Their latched ~/status
+        // says whether they are running; the panel locks them out of each
+        // other too, and this covers a start from the command line.
+        rclcpp::SubscriptionOptions other_options;
+        other_options.callback_group = stop_group_;
+        const auto latched = rclcpp::QoS(1).reliable().transient_local();
+        for (const auto &topic : {params_.track_status_topic, params_.grip_status_topic}) {
+            other_subs_.push_back(create_subscription<DiagnosticStatus>(
+                topic, latched,
+                [this, topic](DiagnosticStatus::SharedPtr msg) {
+                    for (const auto &kv : msg->values) {
+                        if (kv.key == "state") {
+                            std::lock_guard<std::mutex> lock(others_mutex_);
+                            other_state_[topic] = kv.value;
+                        }
+                    }
+                },
+                other_options));
+        }
+
         eq_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(params_.equilibrium_topic,
                                                                     rclcpp::QoS(1));
         status_pub_ = create_publisher<DiagnosticStatus>(
@@ -338,6 +364,9 @@ private:
         get("teleop_calib_axis_tol_rad", p.calib_axis_tol_rad);
         get("teleop_calib_rise_min_rad", p.calib_rise_min_rad);
         get("teleop_calib_rise_max_rad", p.calib_rise_max_rad);
+        get("teleop_friction_n", p.friction_n);
+        get("teleop_track_status_topic", p.track_status_topic);
+        get("teleop_grip_status_topic", p.grip_status_topic);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
         const std::pair<const char *, double> must_be_positive[] = {
@@ -353,7 +382,8 @@ private:
             {"teleop_setpoint_slew_mps", p.slew_mps},
             {"teleop_setpoint_slew_rps", p.slew_rps},
             {"teleop_damping_ratio_max", p.damping_ratio_max},
-            {"teleop_calib_min_m", p.calib_min_m}};
+            {"teleop_calib_min_m", p.calib_min_m},
+            {"teleop_friction_n", p.friction_n}};
         for (const auto &[name, v] : must_be_positive) {
             if (!positive(v)) {
                 throw std::runtime_error(std::string(name) + " must be finite and positive");
@@ -592,6 +622,10 @@ private:
         if (!inactive.empty()) {
             return inactive;
         }
+        const std::string other = other_writer();
+        if (!other.empty()) {
+            return other + " - stop it before TELEOP";
+        }
         // The panel's box for this session, read here and only here.
         std::vector<double> box_x = params_.box_x_m, box_y = params_.box_y_m;
         double box_z_max = params_.box_z_max_m;
@@ -607,11 +641,14 @@ private:
         if (!measured) {
             return "no fresh robot state on " + params_.state_topic;
         }
-        // Clamping into the box keeps the target within the lead cap only
-        // while the arm itself is inside it (teleop_law::clamp_target).
+        if (!teleop_law::finite_pose(*measured)) {
+            return "the measured pose is not finite";
+        }
+        // The box holds the target only while the arm is inside it: an arm
+        // outside would be pulled in on the first engage (teleop_law::clamp_target).
         const tf2::Vector3 &p = measured->getOrigin();
-        if (p.x() < box_x[0] || p.x() > box_x[1] || p.y() < box_y[0] || p.y() > box_y[1] ||
-            p.z() < params_.z_floor_m || p.z() > box_z_max) {
+        if (!(p.x() >= box_x[0] && p.x() <= box_x[1] && p.y() >= box_y[0] && p.y() <= box_y[1] &&
+              p.z() >= params_.z_floor_m && p.z() <= box_z_max)) {
             return "the arm is outside the teleop box - move it inside before TELEOP";
         }
         const teleop_law::Input in = latest_input();
@@ -649,6 +686,21 @@ private:
         const tf2::Vector3 k_rot = axes((*snapshot)[1]);
         if (!(k_pos.length() > 0.0) || !(k_rot.length() > 0.0)) {
             return "the stiffness in force is zero - apply gains before TELEOP";
+        }
+        // Joint friction parks the arm F/k short of the target, along the
+        // softest axis worst. Past half the lead cap the arm barely follows
+        // the hand, and at the cap it may not move at all. TRACK refuses the
+        // same; the soft preset and the controller's own defaults fail here.
+        const double k_min = std::min({k_pos.x(), k_pos.y(), k_pos.z()});
+        if (!(k_min > 0.0 && params_.friction_n / k_min <= 0.5 * params_.max_lead_m)) {
+            char why[240];
+            std::snprintf(why, sizeof(why),
+                          "the gains in force are too soft for teleop: friction (%.1f N) alone "
+                          "leaves the arm up to %.0f mm short of the hand at k_pos %.0f N/m, "
+                          "over half the %.0f mm lead cap - apply commission or stiffer",
+                          params_.friction_n, params_.friction_n / k_min * 1000.0, k_min,
+                          params_.max_lead_m * 1000.0);
+            return why;
         }
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
@@ -802,6 +854,11 @@ private:
         if (!active_ || !session_) {
             return;
         }
+        const std::string other = other_writer();
+        if (!other.empty()) {
+            yield_to(other);
+            return;
+        }
         const auto measured = fresh_measured_ee();
         int buzz_joint = 0;
         const double buzz_nm = buzz_level(&buzz_joint);
@@ -885,6 +942,58 @@ private:
         pending_reason_ = why;
         stop_pending_ = true;
         set_state("stopping", why, DiagnosticStatus::WARN);
+    }
+
+    // Another node writes the equilibrium now: a start from the command
+    // line, or a START that raced this one. A hold or a gain restore from
+    // here would fight it, so teleop just stops: it publishes nothing and
+    // leaves the gains to that node. Under control_mutex_, from the tick.
+    void yield_to(const std::string &other)
+    {
+        const std::string why =
+            other + " - teleop stopped, publishing nothing and leaving the gains to it";
+        RCLCPP_ERROR(get_logger(), "%s", why.c_str());
+        active_ = false;
+        session_.reset();
+        restore_.reset();
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            yaw_deg_ = NAN;
+            lead_mm_ = 0.0;
+        }
+        send_feedback(TeleopFeedback::STOPPED, why);
+        set_state("idle", why, DiagnosticStatus::ERROR);
+    }
+
+    // Empty, or which other node is writing the equilibrium. TRACK is busy
+    // in any state but idle (it also holds gains of its own); GRIP while a
+    // grip or place runs. A status left behind by a node that has since
+    // died does not count: its topic then has no publisher.
+    std::string other_writer()
+    {
+        std::map<std::string, std::string> states;
+        {
+            std::lock_guard<std::mutex> lock(others_mutex_);
+            states = other_state_;
+        }
+        const std::string &track = states[params_.track_status_topic];
+        const std::string &grip = states[params_.grip_status_topic];
+        const struct
+        {
+            const std::string &topic;
+            const char *name;
+            bool busy;
+        } others[] = {
+            {params_.track_status_topic, "TRACK", !track.empty() && track != "idle"},
+            {params_.grip_status_topic, "GRIP", grip == "busy"},
+        };
+        for (const auto &o : others) {
+            if (o.busy && count_publishers(o.topic) > 0) {
+                return std::string(o.name) + " is running (" + o.topic + ": " + states[o.topic] +
+                       ")";
+            }
+        }
+        return {};
     }
 
     void send_feedback(uint8_t event, const std::string &reason)
@@ -974,6 +1083,9 @@ private:
     rclcpp::Subscription<XrInput>::SharedPtr input_sub_;
     rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_sub_;
     rclcpp::Subscription<lifecycle_msgs::msg::TransitionEvent>::SharedPtr transition_sub_;
+    std::vector<rclcpp::Subscription<DiagnosticStatus>::SharedPtr> other_subs_;
+    std::mutex others_mutex_;
+    std::map<std::string, std::string> other_state_;  // status topic -> its last state
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr eq_pub_;
     rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
     rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;

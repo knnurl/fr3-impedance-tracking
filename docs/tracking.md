@@ -92,7 +92,9 @@ The panel first writes the session goal and box to the node with one
 calls `~/start_tracking`. START, in order:
 
 1. Refuses unless the impedance controller is **active**
-   (`list_controllers`).
+   (`list_controllers`), and while TELEOP runs (`teleop_node`'s latched
+   `~/status` is not idle; a status left by a node that has died does not
+   count).
 2. Reads the goal and the workspace box. These are read **only** here, so a
    write during a session cannot move the goal under the arm.
 3. Measures `T_tcp_ee` and reads the hand-eye transform (refuses if either

@@ -81,6 +81,12 @@ the handler also takes the extra argument that versions before 10.1 pass.
 ## `teleop_node`
 
 - **Idle until asked.** It publishes nothing until `~/start_teleop`.
+- **START refuses** without fresh, tracked, visible headset input, with the
+  grip held, in float mode, with the arm outside the box or its pose not
+  finite, while TRACK or a grip sequence runs, and at gains friction would
+  stall: when `teleop_friction_n` / the softest `k_pos_tool` axis is over
+  half the lead cap (the controller's own 150 N/m and the soft preset fail;
+  commission passes).
 - **Calibration first.** Drag the controller about 20 cm along the robot's
   +X, then about 20 cm to its left and up. The first drag finds the headset's
   yaw; the second checks it, and catches a mirrored axis.
@@ -88,12 +94,19 @@ the handler also takes the extra argument that versions before 10.1 pass.
   the hand's motion since the press, scaled by `teleop_scale`.
 - **Holds by itself** on stale, late, resent or hidden input, a tracking
   jump, a lost controller, a recentre or a new XR session (both mean
-  calibrate again), a stale robot state, or a joint near its stop. After a
-  fault, release the grip before squeezing again.
-- **Clamps** the target to 60 mm ahead of the arm, and to the workspace box
-  and floor.
+  calibrate again), a stale robot state, or a joint near its stop. A hold
+  publishes where the arm is, in the orientation START set: position-only
+  teleop never changes the wrist. After a fault, release the grip before
+  squeezing again.
+- **Clamps** the target into the workspace box and above the floor, then to
+  60 mm ahead of the arm, so the lead bound holds wherever the arm is. What
+  the box cuts off is dropped from the mapping: backing the hand off a wall
+  moves the arm at once. What the lead cap cuts is kept, so the arm catches
+  up with a fast hand.
 - **Stops by itself** and restores the gains on buzz, when the controller
-  leaves ACTIVE, and on shutdown.
+  leaves ACTIVE, and on shutdown. If TRACK or a grip sequence starts during
+  a session (from the command line; the panel prevents it), it stops at
+  once, publishing nothing and leaving the gains to that node.
 - **`~/feedback`** carries each event for the operator's hand, and
   **`~/status`** carries the state for the panel.
 
@@ -109,7 +122,10 @@ node with its name.
 - `test/bridge_smoke.py`: a scripted page through the real `xr_bridge` into
   the real `teleop_node` (DDS domain 89).
 - `test/teleop_smoke.py`: the real `teleop_node` in a fake cell with a fake
-  headset (DDS domain 86).
+  headset (DDS domain 86). The fake arm rests up to F/k short of the
+  target (Coulomb friction, 6.5 N); faults are injected mid-move and judged
+  by the arm. It has no spring lag, so its coast numbers are the node's
+  decisions, not the real arm's stopping distance.
 - `test/test_page_logic.js`: the page's pure logic, in node.
 - `test/test_page_contract.py`: frames the page builds pass the bridge's
   parser, and the bridge's messages pass the page's.

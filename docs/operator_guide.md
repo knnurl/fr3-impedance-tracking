@@ -192,7 +192,9 @@ Things to know:
 - **TELEOP** (Quest 2, [fr3_teleop](../fr3_teleop/README.md)) is entered
   only from HOLD, never beside TRACK or GRIP. First connect the headset
   (`ros2 run fr3_teleop quest_usb.sh --awake`) and enter VR on the page
-  (`http://localhost:8080`). The panel then prompts each step: drag about
+  (`http://localhost:8080`). TELEOP needs commission gains or stiffer: at
+  softer gains friction leaves the arm too far behind the hand, and START
+  refuses. The panel then prompts each step: drag about
   20 cm along the robot's +X with the grip held, then about 20 cm to its
   left and up; then squeeze the grip to drive and release it to hold. The
   controller vibrates at each step. While TELEOP runs, the gains, the speed

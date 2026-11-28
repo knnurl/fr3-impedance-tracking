@@ -88,6 +88,7 @@ using std_srvs::srv::Trigger;
 
 struct Params
 {
+    std::string teleop_status_topic;
     std::string pose_topic{"/aruco/pose"};
     std::string raw_pose_topic{"/aruco/pose_raw"};
     std::string base_frame{"fr3_link0"};
@@ -265,6 +266,21 @@ public:
             },
             transition_options);
 
+        // TELEOP writes the same equilibrium. Its latched ~/status says
+        // whether it runs; START refuses while it does (the panel locks the
+        // two out of each other too; this covers a command-line start).
+        teleop_status_sub_ = create_subscription<DiagnosticStatus>(
+            params_.teleop_status_topic, rclcpp::QoS(1).reliable().transient_local(),
+            [this](DiagnosticStatus::SharedPtr msg) {
+                for (const auto &kv : msg->values) {
+                    if (kv.key == "state") {
+                        std::lock_guard<std::mutex> lock(teleop_mutex_);
+                        teleop_state_ = kv.value;
+                    }
+                }
+            },
+            transition_options);
+
         eq_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(params_.equilibrium_topic,
                                                                     rclcpp::QoS(1));
         // Latched, so a panel started mid-run reads the state at once.
@@ -391,6 +407,7 @@ private:
         get("impedance_controller", p.impedance_controller);
         get("equilibrium_topic", p.equilibrium_topic);
         get("tracking_state_topic", p.state_topic);
+        get("tracking_teleop_status_topic", p.teleop_status_topic);
         get("tracking_period_s", p.period_s);
         get("tracking_ki", p.ki);
         get("tracking_lead_max_m", p.lead_max_m);
@@ -773,6 +790,16 @@ private:
         const std::string inactive = controller_inactive();
         if (!inactive.empty()) {
             return inactive;
+        }
+        {
+            // A status left by a teleop_node that has since died does not
+            // count: its topic then has no publisher.
+            std::lock_guard<std::mutex> lock(teleop_mutex_);
+            if (!teleop_state_.empty() && teleop_state_ != "idle" &&
+                count_publishers(params_.teleop_status_topic) > 0) {
+                return "TELEOP is running (" + params_.teleop_status_topic + ": " + teleop_state_ +
+                       ") - stop it before TRACK";
+            }
         }
         // The ALIGN goal cell_panel wrote for this session. Read here and
         // only here: a mid-run write must not move the goal under the arm.
@@ -1452,6 +1479,9 @@ private:
     rclcpp::CallbackGroup::SharedPtr srv_group_;
     rclcpp::CallbackGroup::SharedPtr stop_group_;
     rclcpp::Subscription<lifecycle_msgs::msg::TransitionEvent>::SharedPtr transition_sub_;
+    rclcpp::Subscription<DiagnosticStatus>::SharedPtr teleop_status_sub_;
+    std::mutex teleop_mutex_;
+    std::string teleop_state_;  // teleop_node's last reported state; empty = never heard
     rclcpp::CallbackGroup::SharedPtr param_group_;
     rclcpp::CallbackGroup::SharedPtr tick_group_;
 
