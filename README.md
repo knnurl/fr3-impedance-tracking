@@ -184,8 +184,9 @@ cd ~/fr3_ws
 
 It builds the packages, then runs the C++ unit tests (gtest), the Python
 tests (pytest: panel logic, persistence, grip geometry, vision, estimator
-parity), a smoke test of the real `tracking_node` in a fake cell, and every
-linter. No robot or camera is touched; tests that start ROS nodes use
+parity, the teleop bridge's protocol), smoke tests of the real
+`tracking_node` and `teleop_node` in fake cells and of the real `xr_bridge`
+fed by a scripted page, and every linter. No robot or camera is touched; tests that start ROS nodes use
 their own DDS domains.
 
 ## Documentation

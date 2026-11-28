@@ -126,6 +126,7 @@ class Cell(Node):
         self.max_lead = 0.0                      # largest |eq - arm| seen on arrival
         self.state_on = True
         self.buzz_nm = 0.0
+        self.t_last = time.monotonic()
         self.q = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]   # FR3 ready pose
         self.dq = [0.0] * 7
         self.state_pub = self.create_publisher(
@@ -144,11 +145,13 @@ class Cell(Node):
 
     def _arm(self):
         slew = self.ctl.slew()
+        now = time.monotonic()
         with self.lock:
+            dt, self.t_last = now - self.t_last, now
             if self.eq is not None:
                 d = self.eq - self.ee
                 n = np.linalg.norm(d)
-                step = slew * 0.01
+                step = slew * dt        # by elapsed time: a late callback catches up
                 self.ee = self.eq.copy() if n <= step else self.ee + d * (step / n)
             ee, on = self.ee.copy(), self.state_on
             q, dq = list(self.q), list(self.dq)

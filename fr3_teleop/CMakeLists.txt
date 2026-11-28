@@ -38,6 +38,17 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   DEPENDENCIES std_msgs geometry_msgs)
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
+# The law, header-only, as a target: message generation exports targets, and
+# then ament_target_dependencies uses targets only, so a plain exported
+# include directory would be dropped for downstream users.
+add_library(teleop_law INTERFACE)
+target_include_directories(teleop_law INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_features(teleop_law INTERFACE cxx_std_17)
+ament_target_dependencies(teleop_law INTERFACE tf2 fr3_tracking)
+install(TARGETS teleop_law EXPORT export_${PROJECT_NAME})
+
 add_executable(teleop_node src/teleop_node.cpp)
 target_include_directories(teleop_node PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -97,5 +108,6 @@ if(BUILD_TESTING)
 endif()
 
 ament_export_include_directories(include)
+ament_export_targets(export_${PROJECT_NAME})
 ament_export_dependencies(rosidl_default_runtime tf2 fr3_tracking)
 ament_package()

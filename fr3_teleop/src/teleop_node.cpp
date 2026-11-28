@@ -28,8 +28,11 @@
 //     controller's parameter service, so the node is spun by a
 //     MultiThreadedExecutor and STOP has its own callback group: a STOP is
 //     never queued behind a START.
-//   * THE GAINS. START snapshots what it changes (the slew, and damping when
-//     it caps it) and STOP puts it back, including on Ctrl-C.
+//   * THE GAINS. START snapshots the operator's gains and slew, changes only
+//     the slew (and damping when it caps it), and STOP restores the whole
+//     snapshot, including on Ctrl-C, as TRACK does. So a gain change made
+//     during TELEOP is undone at STOP, and the joint-limit veto keeps the
+//     stiffness read at START: the panel locks the gains while TELEOP runs.
 //
 // Subscriptions only store the latest message and its arrival; all work
 // happens in the timer - except the buzz meter, which must see every 1 kHz
@@ -535,6 +538,14 @@ private:
         if (stamp.nanoseconds() != 0) {
             try {
                 const double stamp_age = (get_clock()->now() - stamp).seconds();
+                // Name a skewed clock rather than leave a "stale" or a
+                // silently ignored stamp unexplained.
+                if (stamp_age < -0.05 || stamp_age > in.age_s + 0.1) {
+                    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+                                         "The bridge's stamps are %.3f s off this node's clock "
+                                         "(arrival age %.3f s) - are the clocks skewed?",
+                                         stamp_age, in.age_s);
+                }
                 if (stamp_age >= -0.05) {
                     in.age_s = std::max(in.age_s, stamp_age);
                 }
@@ -673,8 +684,12 @@ private:
 
         std::lock_guard<std::mutex> lock(control_mutex_);
         if (start_aborted_) {
+            starting_ = false;
             const auto [back, why_not] = apply_params(*snapshot);
             if (!back) {
+                RCLCPP_ERROR(get_logger(),
+                             "Stopped during start, but the gains were NOT restored (%s).",
+                             why_not.c_str());
                 set_state("idle", "stopped during start - gains NOT restored: " + why_not,
                           DiagnosticStatus::WARN);
                 return "stopped during start, but the gains were NOT restored: " + why_not;
@@ -711,6 +726,7 @@ private:
         last_mode_ = session_->mode();
         fault_.clear();
         active_ = true;  // last: everything the tick reads is in place
+        starting_ = false;
         set_state(mode_name(last_mode_), "drag along the robot's +X", DiagnosticStatus::OK);
         send_feedback(TeleopFeedback::STARTED, "calibrate: drag along the robot's +X");
         RCLCPP_INFO(
@@ -737,6 +753,11 @@ private:
         const uint8_t level = fault ? DiagnosticStatus::WARN : DiagnosticStatus::OK;
         const bool was_active = active_.exchange(false);
         session_.reset();
+        {
+            std::lock_guard<std::mutex> status_lock(status_mutex_);
+            yaw_deg_ = NAN;  // nothing from the last session lingers on the panel
+            lead_mm_ = 0.0;
+        }
         if (!was_active && !restore_) {
             if (!starting_) {
                 return {true, "teleop was not running"};
@@ -817,8 +838,8 @@ private:
             if (c.act != Command::Act::kNone) {
                 publish_equilibrium(c.eq);
             }
-            if (c.fault) {
-                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "%s", c.reason.c_str());
+            if (c.fault && c.event != Command::Event::kNone) {
+                RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             lead_mm_ = c.act == Command::Act::kPublish
@@ -909,15 +930,7 @@ private:
 
     void publish_status()
     {
-        double input_age = NAN;
-        {
-            std::lock_guard<std::mutex> lock(input_mutex_);
-            if (latest_input_) {
-                input_age = std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                          latest_input_arrival_)
-                                .count();
-            }
-        }
+        const double input_age = latest_input().age_s;  // the age the gate judges
         const double buzz = buzz_level();
         std::lock_guard<std::mutex> lock(status_mutex_);
         DiagnosticStatus msg;

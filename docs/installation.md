@@ -113,8 +113,9 @@ loopback only, whatever your shell had set, so they cannot meet a real cell.
 ./src/fr3-impedance-tracking/run_tests.sh
 ```
 
-It builds the five packages, runs gtest, pytest, the tracking smoke test
-and the linters, and prints the results. Set `WS=/path/to/ws` if the repo
+It builds the six packages, runs gtest, pytest, the three smoke tests
+(tracking, teleop, and the teleop bridge) and the linters, and prints the
+results. Set `WS=/path/to/ws` if the repo
 is not at `<ws>/src/fr3-impedance-tracking`.
 
 ### 8. Real arm only: one-time PC setup
