@@ -157,7 +157,8 @@ test('bridge messages: anything else throws', () => {
 
 test('every feedback event has a pattern, a tone and a text', () => {
   const names = ['STARTED', 'DRAG_ACCEPTED', 'CALIBRATED', 'DRAG_REJECTED', 'ENGAGED', 'RELEASED',
-    'FAULT', 'CLAMP_ON', 'CLAMP_OFF', 'STOPPED'];
+    'FAULT', 'CLAMP_ON', 'CLAMP_OFF', 'STOPPED', 'ROTATION_LOCKED', 'ROTATION_UNLOCKED',
+    'GRIPPER_CLOSED', 'GRIPPER_EMPTY', 'GRIPPER_OPENED', 'GRIPPER_FAILED'];
   assert.deepStrictEqual(Object.keys(P.HAPTICS).sort(), names.slice().sort());
   for (const n of names) {
     const d = P.describeEvent(n, '');
@@ -171,6 +172,17 @@ test('the patterns the operator must tell apart by feel differ', () => {
     [P.HAPTICS[n].length]));
   const felt = ['STARTED', 'DRAG_ACCEPTED', 'CALIBRATED', 'DRAG_REJECTED', 'FAULT', 'STOPPED'];
   assert.strictEqual(new Set(felt.map(shape)).size, felt.length);
+});
+
+test('no two events feel the same', () => {
+  const felt = Object.keys(P.HAPTICS).filter((n) => P.HAPTICS[n].length > 0);
+  const patterns = felt.map((n) => JSON.stringify(P.HAPTICS[n]));
+  assert.strictEqual(new Set(patterns).size, felt.length);
+  // The Hand's failure is longer than a fault, so neither passes for the other.
+  assert.ok(P.HAPTICS.GRIPPER_FAILED.length > P.HAPTICS.FAULT.length);
+  // Lock and unlock are mirror images: tick-buzz and buzz-tick.
+  assert.deepStrictEqual(P.HAPTICS.ROTATION_UNLOCKED.map((s) => s[1]),
+    P.HAPTICS.ROTATION_LOCKED.map((s) => s[1]).reverse());
 });
 
 test('pattern schedule: pulses at their times, unknown is silent', () => {

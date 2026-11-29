@@ -227,6 +227,12 @@
     CLAMP_ON: [[0.6, 150, 0]],                             // a buzz: the target is cut
     CLAMP_OFF: [],                                         // nothing: no news is good news
     STOPPED: [[0.7, 500, 0]],                              // one very long: TELEOP is over
+    ROTATION_LOCKED: [[0.6, 40, 80], [0.6, 150, 0]],       // tick, then buzz: the tool keeps still
+    ROTATION_UNLOCKED: [[0.6, 150, 80], [0.6, 40, 0]],     // buzz, then tick: it turns again
+    GRIPPER_CLOSED: [[0.8, 120, 0]],                       // one firm pulse: it bit
+    GRIPPER_EMPTY: [[0.8, 120, 100], [0.3, 40, 0]],        // firm, then faint: it bit on nothing
+    GRIPPER_OPENED: [[0.5, 120, 0]],                       // one soft pulse: let go
+    GRIPPER_FAILED: [[1.0, 250, 120], [1.0, 250, 120], [1.0, 250, 0]],  // long triple: the Hand failed
   };
 
   // A pattern as pulses at times from now, for setTimeout.
@@ -245,7 +251,8 @@
   const EVENT_TONE = {
     STARTED: 'info', DRAG_ACCEPTED: 'info', CALIBRATED: 'good', DRAG_REJECTED: 'warn',
     ENGAGED: 'live', RELEASED: 'good', FAULT: 'bad', CLAMP_ON: 'warn', CLAMP_OFF: 'live',
-    STOPPED: 'idle',
+    STOPPED: 'idle', ROTATION_LOCKED: 'info', ROTATION_UNLOCKED: 'live', GRIPPER_CLOSED: 'good',
+    GRIPPER_EMPTY: 'warn', GRIPPER_OPENED: 'good', GRIPPER_FAILED: 'bad',
   };
   const EVENT_TEXT = {
     STARTED: 'Calibrate: drag about 20 cm along the robot\'s +X',
@@ -258,6 +265,12 @@
     CLAMP_ON: 'Limited: the target is cut at a limit',
     CLAMP_OFF: 'Driving: no longer limited',
     STOPPED: 'TELEOP ended',
+    ROTATION_LOCKED: 'Rotation locked: the tool keeps its orientation (A to unlock)',
+    ROTATION_UNLOCKED: 'Rotation on: the tool turns with the hand',
+    GRIPPER_CLOSED: 'Gripper closed on the part',
+    GRIPPER_EMPTY: 'Gripper closed on nothing',
+    GRIPPER_OPENED: 'Gripper open',
+    GRIPPER_FAILED: 'Gripper failed: see why below',
   };
 
   function describeEvent(name, reason) {

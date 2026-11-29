@@ -56,6 +56,12 @@ FEEDBACK_NAMES = {
     TeleopFeedback.ENGAGED: 'ENGAGED', TeleopFeedback.RELEASED: 'RELEASED',
     TeleopFeedback.FAULT: 'FAULT', TeleopFeedback.CLAMP_ON: 'CLAMP_ON',
     TeleopFeedback.CLAMP_OFF: 'CLAMP_OFF', TeleopFeedback.STOPPED: 'STOPPED',
+    TeleopFeedback.ROTATION_LOCKED: 'ROTATION_LOCKED',
+    TeleopFeedback.ROTATION_UNLOCKED: 'ROTATION_UNLOCKED',
+    TeleopFeedback.GRIPPER_CLOSED: 'GRIPPER_CLOSED',
+    TeleopFeedback.GRIPPER_EMPTY: 'GRIPPER_EMPTY',
+    TeleopFeedback.GRIPPER_OPENED: 'GRIPPER_OPENED',
+    TeleopFeedback.GRIPPER_FAILED: 'GRIPPER_FAILED',
 }
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 

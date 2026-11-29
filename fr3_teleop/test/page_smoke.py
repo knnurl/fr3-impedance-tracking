@@ -387,9 +387,18 @@ def run_checks(check, w, pw, url, restart_bridge, shots):
     p = pulses_after(t_js)
     check('a new event cuts the old pattern short',
           [x['i'] for x in p][-1] == 0.3 and 0.8 not in [x['i'] for x in p], p)
+    # M6's events cross the real bridge by name, and the page knows them.
+    w.send(TeleopFeedback.GRIPPER_EMPTY, 'closed on nothing (0.4 mm)')
+    time.sleep(0.3)
+    check('a gripper event reaches the page by name, with its reason',
+          text(page, '#v-feedback') == 'Gripper closed on nothing'
+          and 'closed on nothing (0.4 mm)' in text(page, '#v-reason'),
+          (text(page, '#v-feedback'), text(page, '#v-reason')))
     for event in (TeleopFeedback.DRAG_ACCEPTED, TeleopFeedback.DRAG_REJECTED,
                   TeleopFeedback.RELEASED, TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF,
-                  TeleopFeedback.STOPPED):
+                  TeleopFeedback.ROTATION_LOCKED, TeleopFeedback.ROTATION_UNLOCKED,
+                  TeleopFeedback.GRIPPER_CLOSED, TeleopFeedback.GRIPPER_OPENED,
+                  TeleopFeedback.GRIPPER_FAILED, TeleopFeedback.STOPPED):
         w.send(event)
         time.sleep(0.05)
     time.sleep(0.3)
