@@ -367,6 +367,11 @@ The chip shows the next episode's number, or the number and running time
 of the one recording. While grip_node runs a sequence, click 2 stops the
 recording but leaves the Hand alone.
 
+TELEOP's trigger also drives the Hand. Click 2 closes and opens it all the
+same, and teleop_node does not see those two moves: if you closed the Hand
+with the trigger before click 2, your next press asks for open (the Hand is
+already open), and the press after that closes it.
+
 Each episode is a folder `episode_NNNN_<date>_<time>` in
 `~/act_recordings_teleop`, or in `$FR3_EPISODE_DIR` if set. The numbers
 carry on from the highest one already in the folder. The layout is the
