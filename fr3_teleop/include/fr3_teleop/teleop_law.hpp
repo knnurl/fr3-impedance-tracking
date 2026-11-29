@@ -29,6 +29,7 @@
 #include <utility>
 
 #include <tf2/LinearMath/Matrix3x3.h>
+#include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2/LinearMath/Vector3.h>
 
@@ -83,6 +84,33 @@ struct Config
     // backlog over a slow link). Long enough to remember the best path, short
     // enough that headset-to-PC clock drift stays well under a millisecond.
     double lateness_window_s{60.0};
+    // Orientation. The hand's rotation since the grip press turns the target
+    // about the base's axes through the TCP, its angle times rot_scale.
+    double rot_scale{1.0};
+    // The orientation box, relative to START's orientation: the tool axis
+    // tilts at most max_tilt_rad, and the tool turns about that axis at most
+    // max_twist_rad either way. Cut, not held, and the cut folds into the
+    // anchor, as for the workspace box.
+    double max_tilt_rad{0.785};
+    double max_twist_rad{1.571};
+    // How far the target orientation may lead the measured one: as
+    // max_lead_m, the worst turn left if this node dies. TRACK's value.
+    double max_lead_rad{0.26};
+    // The angular jump guard, as the positional one: a hand turns at a few
+    // rad/s at most; a tracking glitch flips faster. The slack is noise.
+    double max_hand_rate_rps{10.0};
+    double hand_turn_slack_rad{0.1};
+    // A hold takes the measured orientation only when the wrist lags the
+    // target by more than this. Within it the spring cannot beat the wrist's
+    // friction, so nothing would move and the commanded orientation is kept:
+    // taking the measured one there would ratchet at every release. Beyond
+    // it the wrist is turning, and the measured orientation stops it. The
+    // node sets 1.5 x the friction band of the gains in force; the default
+    // keeps the commanded orientation always.
+    double rot_hold_band_rad{M_PI};
+    // The trigger drives the gripper, with hysteresis like the grip.
+    double trigger_engage{0.7};
+    double trigger_release{0.3};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -234,6 +262,95 @@ inline tf2::Vector3 clamp_target(const tf2::Vector3 &p, const tf2::Vector3 &meas
     return out;
 }
 
+// -q, the same rotation (tf2 declares unary minus twice, so `-q` is ambiguous).
+inline tf2::Quaternion flip(const tf2::Quaternion &q)
+{
+    return tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
+}
+
+// The angle of a rotation, the short way round, in [0, pi]. atan2 rather
+// than tf2's acos, which loses precision at small angles.
+inline double rotation_angle(const tf2::Quaternion &q)
+{
+    const double v = std::sqrt(q.x() * q.x() + q.y() * q.y() + q.z() * q.z());
+    return 2.0 * std::atan2(v, std::abs(q.w()));
+}
+
+// The rotation taking a to b, in the base frame, the short way round.
+inline double angle_between(const tf2::Quaternion &a, const tf2::Quaternion &b)
+{
+    return rotation_angle(b * a.inverse());
+}
+
+// q's rotation with its angle times s, about the same axis, the short way
+// round: q and -q are the same rotation and give the same result.
+inline tf2::Quaternion scale_rotation(tf2::Quaternion q, double s)
+{
+    if (q.w() < 0.0) {
+        q = flip(q);
+    }
+    const tf2::Vector3 v(q.x(), q.y(), q.z());
+    const double len = v.length();
+    if (!(len > 1e-12)) {
+        return tf2::Quaternion(0.0, 0.0, 0.0, 1.0);
+    }
+    return tf2::Quaternion(v / len, 2.0 * std::atan2(len, q.w()) * s);
+}
+
+// The orientation box. d = q * start^-1 is the turn from START's
+// orientation, in the base frame. It splits into a twist about START's tool
+// axis n (z of the tool) and a swing, whose axis is square to n: the swing
+// alone moves the tool axis, so its angle is the tilt. Each is cut to its
+// limit, about the same axis.
+inline tf2::Quaternion box_rotation(const tf2::Quaternion &q, const tf2::Quaternion &start,
+                                    const Config &cfg, std::string *reason)
+{
+    tf2::Quaternion d = q * start.inverse();
+    if (d.w() < 0.0) {
+        d = flip(d);
+    }
+    const tf2::Vector3 n = tf2::quatRotate(start, tf2::Vector3(0.0, 0.0, 1.0));
+    const double along = tf2::Vector3(d.x(), d.y(), d.z()).dot(n);
+    const double twist = 2.0 * std::atan2(along, d.w());  // signed, about n
+    tf2::Quaternion tw(n.x() * along, n.y() * along, n.z() * along, d.w());
+    tw = tw.length() > 1e-12 ? tw.normalized() : tf2::Quaternion(0.0, 0.0, 0.0, 1.0);
+    const tf2::Quaternion swing = d * tw.inverse();
+    const double tilt = rotation_angle(swing);
+    std::string why;
+    if (!(std::abs(twist) <= cfg.max_twist_rad)) {
+        tw = tf2::Quaternion(n, std::copysign(cfg.max_twist_rad, twist));
+        why = "twist " + deg(std::abs(twist)) + " deg cut to " + deg(cfg.max_twist_rad) + " deg";
+    }
+    tf2::Quaternion sw = swing;
+    if (!(tilt <= cfg.max_tilt_rad)) {
+        sw = scale_rotation(swing, cfg.max_tilt_rad / tilt);
+        why += std::string(why.empty() ? "" : ", ") + "tilt " + deg(tilt) + " deg cut to " +
+               deg(cfg.max_tilt_rad) + " deg";
+    }
+    if (reason) {
+        *reason = why;
+    }
+    return (sw * tw * start).normalized();
+}
+
+// The target orientation cut back to max_lead_rad from the measured one,
+// along the shortest turn between them.
+inline tf2::Quaternion lead_rotation(const tf2::Quaternion &q, const tf2::Quaternion &measured,
+                                     const Config &cfg, std::string *reason)
+{
+    const double a = angle_between(measured, q);
+    if (reason) {
+        reason->clear();
+    }
+    if (!(a > cfg.max_lead_rad)) {
+        return q;  // NaN as well: the caller's finite check holds on it
+    }
+    if (reason) {
+        *reason = "turn " + deg(a) + " deg cut to " + deg(cfg.max_lead_rad) + " deg";
+    }
+    return (scale_rotation(q * measured.inverse(), cfg.max_lead_rad / a) * measured).normalized();
+}
+
 // How much later than the best path a frame arrived, without synchronised
 // clocks: offset = arrival on the PC - send time on the headset is the true
 // delay plus an unknown, constant clock difference, so its excess over the
@@ -266,10 +383,13 @@ private:
 struct Input
 {
     tf2::Vector3 grip_xr{NAN, NAN, NAN};  // grip-space position in the XR reference space, m
+    tf2::Quaternion grip_q_xr{0.0, 0.0, 0.0, 1.0};  // and its orientation there
     bool tracked{true};          // false when the headset only estimates the pose (out of view)
     bool visible{true};          // false when the XR session is hidden or blurred (a system menu)
     double squeeze{0.0};         // the grip button, analog 0 to 1: the clutch
     uint32_t presses{0};         // grip presses the page has counted; catches one hidden in a gap
+    double trigger{0.0};         // the trigger, analog 0 to 1: the gripper
+    bool button_a{false};        // A: the rotation lock
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
     double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
@@ -302,8 +422,13 @@ struct Command
         kDragRejected,
         kFault,
         kClampOn,
-        kClampOff
+        kClampOff,
+        kRotationLocked,
+        kRotationUnlocked
     };
+    // What the Franka Hand should do. The law only decides; the node sends
+    // the action. Never on a faulty frame, never while calibrating.
+    enum class Gripper { kNone, kClose, kOpen };
     // Built field by field ({act, eq, reason, fault, event}); target_raw is
     // set after, where there is one.
     Command() = default;
@@ -321,6 +446,7 @@ struct Command
     // limit took away. Empty when no target was computed (calibrating,
     // released, a fault).
     std::optional<tf2::Transform> target_raw;
+    Gripper gripper{Gripper::kNone};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -341,14 +467,30 @@ using Veto = std::function<std::string(const tf2::Transform &)>;
 // only once a release has been seen, so a burst of old poses after a stall
 // can never move the arm. A vetoed target holds once and stays engaged, so
 // the operator backs out by moving the hand back.
+//
+// Orientation: target orientation = scale(R dQ R^T) * anchor orientation,
+// where dQ is the hand's turn since the press in XR axes and R the
+// calibrated rotation, so the tool turns about the base axes through the
+// TCP as the hand turns. Boxed against START's orientation (the cut folds
+// into the anchor), then lead-capped against the measured orientation. A
+// toggles a rotation lock (re-anchoring, so no jump). The trigger toggles
+// the gripper, in READY and ENGAGED only; after a fault a trigger or A press
+// counts only once released, as the grip.
 class Session
 {
 public:
     enum class Mode { kCalibrateX, kCalibrateY, kReady, kEngaged };
 
+    // hand_closed: whether the Franka Hand is closed at START (the node reads
+    // its width), so the first trigger press asks for the other.
     Session(const Config &cfg, const tf2::Transform &seed, uint32_t xr_session,
-            uint32_t space_resets)
-        : cfg_(cfg), last_(seed), session_(xr_session), resets_(space_resets)
+            uint32_t space_resets, bool hand_closed = false)
+        : cfg_(cfg),
+          last_(seed),
+          session_(xr_session),
+          resets_(space_resets),
+          start_rot_(seed.getRotation().normalized()),
+          hand_closed_(hand_closed)
     {}
 
     Command tick(const Input &in, const tf2::Transform &measured_ee, const Veto &veto = nullptr)
@@ -369,6 +511,8 @@ public:
 
     Mode mode() const { return mode_; }
     double yaw_rad() const { return yaw_; }
+    bool rotation_locked() const { return rot_locked_; }
+    bool hand_closed() const { return hand_closed_; }
     const tf2::Transform &last_published() const { return last_; }
 
 private:
@@ -425,12 +569,59 @@ private:
             release_required_ = false;
         }
         const bool armed = press && !release_required_;
-        Command::Event event = Command::Event::kNone;
 
+        // The trigger and A, followed in every mode so a press held through
+        // calibration or a fault never fires later.
+        bool trig = triggered_;
+        if (in.trigger >= cfg_.trigger_engage) {
+            trig = true;
+        } else if (in.trigger <= cfg_.trigger_release) {
+            trig = false;
+        }
+        const bool trigger_press = trig && !triggered_;
+        triggered_ = trig;
+        if (!trig) {
+            trigger_release_required_ = false;
+        }
+        const bool a_press = in.button_a && !a_down_;
+        a_down_ = in.button_a;
+        if (!in.button_a) {
+            a_release_required_ = false;
+        }
+        if (mode_ == Mode::kCalibrateX || mode_ == Mode::kCalibrateY) {
+            return calibrate(in, armed, release);
+        }
+        Command::Gripper hand = Command::Gripper::kNone;
+        if (trigger_press && !trigger_release_required_) {
+            hand = hand_closed_ ? Command::Gripper::kOpen : Command::Gripper::kClose;
+            hand_closed_ = !hand_closed_;
+        }
+        Command::Event lock_event = Command::Event::kNone;
+        if (a_press && !a_release_required_) {
+            rot_locked_ = !rot_locked_;
+            lock_event =
+                rot_locked_ ? Command::Event::kRotationLocked : Command::Event::kRotationUnlocked;
+            if (mode_ == Mode::kEngaged) {
+                engage(in);  // re-anchor: the next target is the last one, no jump
+            }
+        }
+        Command c = drive(in, measured_ee, veto, armed, press, squeezed);
+        c.gripper = hand;
+        if (c.event == Command::Event::kNone) {
+            c.event = lock_event;
+        }
+        return c;
+    }
+
+    // READY and ENGAGED: the clutch, then the target.
+    Command drive(const Input &in, const tf2::Transform &measured_ee, const Veto &veto, bool armed,
+                  bool press, bool squeezed)
+    {
+        Command::Event event = Command::Event::kNone;
         switch (mode_) {
             case Mode::kCalibrateX:
             case Mode::kCalibrateY:
-                return calibrate(in, armed, release);
+                return none({}, false);  // not reached: step() calibrates
             case Mode::kReady:
                 if (!armed) {
                     return none({}, false);
@@ -453,16 +644,30 @@ private:
                 break;
         }
         const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * cfg_.scale;
-        std::optional<tf2::Transform> raw;
-        if (finite_vec(want)) {
-            raw = tf2::Transform(anchor_.getRotation(), want);
+        // The hand's turn since the press, about the base's axes, scaled.
+        tf2::Quaternion turn(0.0, 0.0, 0.0, 1.0);
+        if (!rot_locked_) {
+            const tf2::Quaternion d_xr = in.grip_q_xr.normalized() * q0_.inverse();
+            turn = scale_rotation(rot_q_ * d_xr * rot_q_.inverse(), cfg_.rot_scale);
         }
-        std::string box_why, lead_why;
+        const tf2::Quaternion want_q = (turn * anchor_.getRotation()).normalized();
+        std::optional<tf2::Transform> raw;
+        if (finite_vec(want) && std::isfinite(want_q.w())) {
+            raw = tf2::Transform(want_q, want);
+        }
+        std::string box_why, lead_why, tilt_why, turn_why;
         const tf2::Vector3 boxed = box_target(want, cfg_, &box_why);
         const tf2::Vector3 p = lead_target(boxed, measured_ee.getOrigin(), cfg_, &lead_why);
-        const std::string cut =
-            box_why + (box_why.empty() || lead_why.empty() ? "" : ", ") + lead_why;
-        const tf2::Transform eq(anchor_.getRotation(), p);
+        const tf2::Quaternion boxed_q = box_rotation(want_q, start_rot_, cfg_, &tilt_why);
+        const tf2::Quaternion q =
+            lead_rotation(boxed_q, measured_ee.getRotation(), cfg_, &turn_why);
+        std::string cut;
+        for (const std::string *part : {&box_why, &lead_why, &tilt_why, &turn_why}) {
+            if (!part->empty()) {
+                cut += (cut.empty() ? "" : ", ") + *part;
+            }
+        }
+        const tf2::Transform eq(q, p);
         if (!finite_pose(eq)) {
             drop_clutch();
             return hold(measured_ee, "the target pose is not finite", true);
@@ -483,6 +688,7 @@ private:
         // wall moves the arm at once, instead of first unwinding the overshoot.
         // The lead cut stays in it, so the arm catches up with a fast hand.
         anchor_.setOrigin(anchor_.getOrigin() + (boxed - want));
+        anchor_.setRotation((turn.inverse() * boxed_q).normalized());
         Command c{Command::Act::kPublish, eq, cut, false, event};
         c.target_raw = raw;
         return c;
@@ -523,6 +729,8 @@ private:
             why = "the controller is not tracked - keep it in the headset's view";
         } else if (!finite_vec(in.grip_xr)) {
             why = "the controller position is not finite";
+        } else if (!(std::abs(in.grip_q_xr.length() - 1.0) <= 0.1)) {
+            why = "the controller orientation is not a rotation";
         } else if (!std::isfinite(in.headset_time_s) || !std::isfinite(in.arrival_s)) {
             why = "the headset frame has no usable time";
         }
@@ -536,13 +744,21 @@ private:
             const double dt = std::max(0.0, in.headset_time_s - prev_time_);
             const bool jumped = has_prev_ && !(step.length() <= cfg_.max_hand_speed_mps * dt +
                                                                     cfg_.hand_step_slack_m);
+            const tf2::Quaternion q = in.grip_q_xr.normalized();
+            const double turned = has_prev_ ? angle_between(prev_q_, q) : 0.0;
+            const bool flipped =
+                has_prev_ && !(turned <= cfg_.max_hand_rate_rps * dt + cfg_.hand_turn_slack_rad);
             if (jumped) {
                 why = "the controller jumped " + mm(step.length()) + " mm in " + mm(dt) +
+                      " ms - tracking glitch";
+            } else if (flipped) {
+                why = "the controller turned " + deg(turned) + " deg in " + mm(dt) +
                       " ms - tracking glitch";
             }
             // After a jump the new place is the reference, so one glitch
             // faults once.
             prev_grip_ = in.grip_xr;
+            prev_q_ = q;
             prev_time_ = in.headset_time_s;
             has_prev_ = true;
         }
@@ -557,6 +773,7 @@ private:
         mode_ = Mode::kEngaged;
         anchor_ = last_;
         hand0_ = in.grip_xr;
+        q0_ = in.grip_q_xr.normalized();
         vetoed_ = false;
     }
 
@@ -565,14 +782,18 @@ private:
         return {Command::Act::kNone, last_, why, fault, event};
     }
 
-    // Where the arm is, in the orientation the session commands. Taking the
-    // arm's own orientation would adopt its at-rest error at every release,
-    // and the wrist would ratchet away from START's orientation, which
-    // position-only teleop has no way to correct.
+    // Where the arm is, in the orientation the session commands unless the
+    // wrist lags it by more than rot_hold_band_rad (it is turning: stop it
+    // where it is). Taking the arm's own orientation at rest would adopt its
+    // friction error at every release, and the wrist would ratchet away from
+    // START's orientation.
     Command hold(const tf2::Transform &measured_ee, const std::string &why, bool fault,
                  Command::Event event = Command::Event::kNone)
     {
-        last_ = tf2::Transform(last_.getRotation(), measured_ee.getOrigin());
+        const tf2::Quaternion kept = last_.getRotation();
+        const tf2::Quaternion m = measured_ee.getRotation();
+        const bool turning = angle_between(kept, m) > cfg_.rot_hold_band_rad;
+        last_ = tf2::Transform(turning ? m : kept, measured_ee.getOrigin());
         return {Command::Act::kHold, last_, why, fault, event};
     }
 
@@ -583,6 +804,8 @@ private:
             mode_ = Mode::kReady;
         }
         release_required_ = true;
+        trigger_release_required_ = true;
+        a_release_required_ = true;
         dragging_ = false;
         vetoed_ = false;
     }
@@ -627,6 +850,7 @@ private:
             return none("left-and-up drag rejected: " + why, true, Command::Event::kDragRejected);
         }
         rot_ = base_from_xr(yaw_);
+        rot_.getRotation(rot_q_);
         mode_ = Mode::kReady;
         return none({}, false, Command::Event::kCalibrated);
     }
@@ -664,6 +888,21 @@ private:
     tf2::Matrix3x3 rot_;
     tf2::Transform anchor_;
     tf2::Vector3 hand0_;
+    // Orientation: START's (the box is relative to it), the hand's at the
+    // press, the calibrated rotation as a quaternion, the last frame's (the
+    // angular jump guard), and the lock.
+    tf2::Quaternion start_rot_;
+    tf2::Quaternion q0_{0.0, 0.0, 0.0, 1.0};
+    tf2::Quaternion rot_q_{0.0, 0.0, 0.0, 1.0};
+    tf2::Quaternion prev_q_{0.0, 0.0, 0.0, 1.0};
+    bool rot_locked_{false};
+    // The trigger and A: hysteresis or edge state, and whether a release
+    // must be seen first (after a fault, as the grip).
+    bool triggered_{false};
+    bool trigger_release_required_{false};
+    bool a_down_{false};
+    bool a_release_required_{false};
+    bool hand_closed_;
 };
 
 }  // namespace teleop_law

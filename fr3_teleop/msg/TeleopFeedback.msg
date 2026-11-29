@@ -15,6 +15,12 @@ uint8 FAULT=7           # a fault held the arm or dropped the clutch (reason say
 uint8 CLAMP_ON=8        # the target is cut at the lead cap, the box or the floor
 uint8 CLAMP_OFF=9       # no longer cut
 uint8 STOPPED=10        # TELEOP ended
+uint8 ROTATION_LOCKED=11    # A: the tool keeps its orientation; the hand only moves it
+uint8 ROTATION_UNLOCKED=12  # A again: the tool turns with the hand
+uint8 GRIPPER_CLOSED=13     # the Hand closed on something
+uint8 GRIPPER_EMPTY=14      # the Hand closed on nothing (under 3 mm)
+uint8 GRIPPER_OPENED=15     # the Hand opened
+uint8 GRIPPER_FAILED=16     # a Hand action failed (reason says why)
 
 std_msgs/Header header
 uint8 event

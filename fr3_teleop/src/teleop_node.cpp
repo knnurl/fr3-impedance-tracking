@@ -138,6 +138,10 @@ uint8_t feedback_code(Command::Event event)
             return TeleopFeedback::CLAMP_ON;
         case Command::Event::kClampOff:
             return TeleopFeedback::CLAMP_OFF;
+        case Command::Event::kRotationLocked:
+            return TeleopFeedback::ROTATION_LOCKED;
+        case Command::Event::kRotationUnlocked:
+            return TeleopFeedback::ROTATION_UNLOCKED;
         case Command::Event::kNone:
             break;
     }

@@ -69,6 +69,9 @@ struct Feed
     double late_s{0.0};       // extra delay on the link
     bool visible{true};
     bool tracked{true};
+    tf2::Quaternion q{0.0, 0.0, 0.0, 1.0};  // the hand's orientation in the XR space
+    double trigger{0.0};
+    bool a{false};
     Input last;
 
     void grip(bool on)
@@ -86,6 +89,9 @@ struct Feed
         node_s += dt;
         ++seq;
         last.grip_xr = hand;
+        last.grip_q_xr = q;
+        last.trigger = trigger;
+        last.button_a = a;
         last.tracked = tracked;
         last.visible = visible;
         last.squeeze = squeeze;
@@ -1192,4 +1198,402 @@ TEST(RawTarget, OnlyWhenTheHandAskedForSomewhere)
     EXPECT_EQ(vetoed.act, Command::Act::kHold);
     ASSERT_TRUE(vetoed.target_raw.has_value());
     EXPECT_GT(vetoed.target_raw->getOrigin().x(), kArm.getOrigin().x() + 0.005);
+}
+
+// --- M6: orientation -----------------------------------------------------------
+
+namespace {
+
+constexpr double kDeg = M_PI / 180.0;
+const tf2::Vector3 kXrRight(1, 0, 0), kXrUp(0, 1, 0), kXrBack(0, 0, 1);
+
+double between(const tf2::Quaternion &a, const tf2::Quaternion &b)
+{
+    return teleop_law::angle_between(a, b);
+}
+
+// Turns the hand by `rad` about an axis fixed in the XR space, in frames of
+// at most 5 deg (under the angular jump guard). With `follow` the arm has
+// reached each target before the next frame, so the lead cap never cuts.
+Command turn(Session &s, Feed &f, const tf2::Vector3 &axis_xr, double rad, bool follow = true,
+             tf2::Transform *arm_io = nullptr)
+{
+    tf2::Transform arm = arm_io ? *arm_io : kArm;
+    const int n = std::max(1, static_cast<int>(std::ceil(std::abs(rad) / (5 * kDeg))));
+    const tf2::Quaternion step(axis_xr, rad / n);
+    Command c;
+    for (int i = 0; i < n; ++i) {
+        f.q = (step * f.q).normalized();
+        c = tick(s, f, arm);
+        if (follow && c.act == Command::Act::kPublish) {
+            arm.setRotation(c.eq.getRotation());
+        }
+    }
+    if (arm_io) {
+        *arm_io = arm;
+    }
+    return c;
+}
+
+}  // namespace
+
+TEST(Orientation, ScaleAndAnglesTakeTheShortWay)
+{
+    const tf2::Quaternion q(tf2::Vector3(0, 0, 1), 40 * kDeg);
+    const tf2::Quaternion neg(-q.x(), -q.y(), -q.z(), -q.w());
+    EXPECT_NEAR(teleop_law::rotation_angle(q), 40 * kDeg, 1e-12);
+    EXPECT_NEAR(teleop_law::rotation_angle(neg), 40 * kDeg, 1e-12);
+    EXPECT_NEAR(between(teleop_law::scale_rotation(q, 0.5),
+                        tf2::Quaternion(tf2::Vector3(0, 0, 1), 20 * kDeg)),
+                0.0, 1e-12);
+    EXPECT_NEAR(between(teleop_law::scale_rotation(neg, 0.5),
+                        tf2::Quaternion(tf2::Vector3(0, 0, 1), 20 * kDeg)),
+                0.0, 1e-12);
+    // A tiny angle keeps its precision (acos would lose it).
+    EXPECT_NEAR(teleop_law::rotation_angle(tf2::Quaternion(tf2::Vector3(1, 0, 0), 1e-7)), 1e-7,
+                1e-15);
+}
+
+TEST(Orientation, HandTurnsMapToTheBaseAxesAtEveryYaw)
+{
+    for (double yaw : {0.0, 1.0, -2.0, 3.0}) {
+        for (const tf2::Vector3 &axis : {kXrRight, kXrUp, kXrBack}) {
+            Feed f;
+            Session s = start(f);
+            calibrate(s, f, yaw);
+            f.grip(true);
+            ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
+            const Command c = turn(s, f, axis, 10 * kDeg);
+            ASSERT_EQ(c.act, Command::Act::kPublish);
+            const tf2::Vector3 base_axis = base_from_xr(yaw) * axis;
+            const tf2::Quaternion want = tf2::Quaternion(base_axis, 10 * kDeg) * kArm.getRotation();
+            EXPECT_NEAR(between(c.eq.getRotation(), want), 0.0, 1e-9)
+                << "yaw " << yaw << ", axis " << axis.x() << " " << axis.y() << " " << axis.z();
+        }
+    }
+    // Up is up whatever the yaw: a turn about XR up is a turn about base z.
+    EXPECT_NEAR((base_from_xr(2.0) * kXrUp - tf2::Vector3(0, 0, 1)).length(), 0.0, 1e-12);
+}
+
+TEST(Orientation, ScaleHalvesTheTurn)
+{
+    Config cfg;
+    cfg.rot_scale = 0.5;
+    Feed f;
+    Session s = start(f, cfg);
+    engaged(s, f);
+    const Command c = turn(s, f, kXrUp, 20 * kDeg);
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), 10 * kDeg, 1e-9);
+}
+
+TEST(Orientation, EngagingNeverJumpsInOrientation)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.4);
+    // Any hand pose, reached at a hand's pace (a snap would be a tracking glitch).
+    turn(s, f, tf2::Vector3(1, 2, 3).normalized(), 70 * kDeg);
+    f.grip(true);
+    const Command c = tick(s, f);
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), 0.0, 1e-12);
+}
+
+TEST(Orientation, ASignFlipIsNeitherAJumpNorATurn)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const Command before = turn(s, f, kXrUp, 8 * kDeg);
+    f.q = tf2::Quaternion(-f.q.x(), -f.q.y(), -f.q.z(), -f.q.w());
+    tf2::Transform arm(before.eq.getRotation(), kArm.getOrigin());
+    const Command c = tick(s, f, arm);
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_FALSE(c.fault);
+    EXPECT_NEAR(between(c.eq.getRotation(), before.eq.getRotation()), 0.0, 1e-9);
+}
+
+TEST(Orientation, AFlipFasterThanAHandIsATrackingGlitch)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.q = tf2::Quaternion(kXrUp, 60 * kDeg) * f.q;  // 60 deg in one 14 ms frame
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("turned"), std::string::npos) << c.reason;
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+    // The new orientation is the reference: a re-grab from there is fine.
+    f.grip(false);
+    tick(s, f);
+    f.grip(true);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
+TEST(Orientation, TheLeadCapCutsAlongTheShortestTurnAndTheWristCatchesUp)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const Command c = turn(s, f, kXrUp, 40 * kDeg, false);  // the arm does not turn
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    Config cfg;
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), cfg.max_lead_rad, 1e-9);
+    EXPECT_NE(c.reason.find("turn"), std::string::npos) << c.reason;
+    // About the same axis as the hand: base z.
+    const tf2::Quaternion cut(tf2::Vector3(0, 0, 1), cfg.max_lead_rad);
+    EXPECT_NEAR(between(c.eq.getRotation(), cut * kArm.getRotation()), 0.0, 1e-9);
+    // The cut is not kept: once the wrist catches up, the target is the hand's 40 deg.
+    const tf2::Transform caught(
+        tf2::Quaternion(tf2::Vector3(0, 0, 1), 35 * kDeg) * kArm.getRotation(), kArm.getOrigin());
+    const Command later = tick(s, f, caught);
+    EXPECT_NEAR(between(later.eq.getRotation(), kArm.getRotation()), 40 * kDeg, 1e-9);
+}
+
+TEST(Orientation, TheTiltBoxCutsAndTurningBackMovesAtOnce)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    tf2::Transform arm = kArm;
+    // About XR forward-back = base x: the tool axis (down) tilts.
+    Command c = turn(s, f, kXrBack, -60 * kDeg, true, &arm);
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    Config cfg;
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), cfg.max_tilt_rad, 1e-9);
+    EXPECT_NE(c.reason.find("tilt"), std::string::npos) << c.reason;
+    c = turn(s, f, kXrBack, 10 * kDeg, true, &arm);
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), cfg.max_tilt_rad - 10 * kDeg,
+                1e-9);
+    EXPECT_EQ(c.reason, "");
+}
+
+TEST(Orientation, TheTwistBoxCutsAndTurningBackMovesAtOnce)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    tf2::Transform arm = kArm;
+    // About XR up = base z: the tool turns about its own (vertical) axis.
+    Command c = turn(s, f, kXrUp, 120 * kDeg, true, &arm);
+    Config cfg;
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), cfg.max_twist_rad, 1e-9);
+    EXPECT_NE(c.reason.find("twist"), std::string::npos) << c.reason;
+    c = turn(s, f, kXrUp, -10 * kDeg, true, &arm);
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), cfg.max_twist_rad - 10 * kDeg,
+                1e-9);
+}
+
+TEST(Orientation, TheBoxAloneAndTheLeadAloneAlwaysHold)
+{
+    std::mt19937 rng(11);
+    std::normal_distribution<double> g(0.0, 1.0);
+    auto random_q = [&]() { return tf2::Quaternion(g(rng), g(rng), g(rng), g(rng)).normalized(); };
+    Config cfg;
+    const tf2::Quaternion start = kArm.getRotation();
+    const tf2::Vector3 n = tf2::quatRotate(start, tf2::Vector3(0, 0, 1));
+    for (int i = 0; i < 200000; ++i) {
+        const tf2::Quaternion q = random_q(), measured = random_q();
+        const tf2::Quaternion boxed = teleop_law::box_rotation(q, start, cfg, nullptr);
+        const tf2::Vector3 axis = tf2::quatRotate(boxed, tf2::Vector3(0, 0, 1));
+        const double tilt = std::atan2(axis.cross(n).length(), axis.dot(n));
+        ASSERT_LE(tilt, cfg.max_tilt_rad + 1e-9) << i;
+        const tf2::Quaternion out = teleop_law::lead_rotation(boxed, measured, cfg, nullptr);
+        ASSERT_LE(between(out, measured), cfg.max_lead_rad + 1e-9) << i;
+        ASSERT_NEAR(out.length(), 1.0, 1e-9) << i;
+    }
+}
+
+TEST(Orientation, ANonRotationIsAnInputFault)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.q = tf2::Quaternion(0.0, 0.0, 0.0, 0.5);
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("orientation"), std::string::npos) << c.reason;
+}
+
+// --- M6: the rotation lock (A) -------------------------------------------------
+
+TEST(RotationLock, AKeepsTheOrientationAndAgainLetsItTurnWithoutAJump)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    tf2::Transform arm = kArm;
+    turn(s, f, kXrUp, 10 * kDeg, true, &arm);
+    f.a = true;
+    Command c = tick(s, f, arm);
+    EXPECT_EQ(c.event, Command::Event::kRotationLocked);
+    EXPECT_TRUE(s.rotation_locked());
+    const tf2::Quaternion held = c.eq.getRotation();
+    f.a = false;
+    tick(s, f, arm);
+    c = turn(s, f, kXrUp, 20 * kDeg, true, &arm);  // turns, and also moves:
+    f.hand += xr_from_base(0, {0.02, 0, 0});
+    c = tick(s, f, arm);
+    EXPECT_NEAR(between(c.eq.getRotation(), held), 0.0, 1e-9);
+    EXPECT_GT(c.eq.getOrigin().x(), kArm.getOrigin().x() + 0.005);  // position still follows
+    f.a = true;
+    c = tick(s, f, arm);
+    EXPECT_EQ(c.event, Command::Event::kRotationUnlocked);
+    EXPECT_NEAR(between(c.eq.getRotation(), held), 0.0, 1e-9);  // no jump to the hand's 30 deg
+    f.a = false;
+    c = turn(s, f, kXrUp, 5 * kDeg, true, &arm);
+    EXPECT_NEAR(between(c.eq.getRotation(), held), 5 * kDeg, 1e-9);
+}
+
+TEST(RotationLock, APressDuringAFaultDoesNotToggleLater)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.a = true;
+    s.tick(f.stall(1.0), kArm);  // stale, A down
+    f.grip(false);
+    EXPECT_NE(tick(s, f).event, Command::Event::kRotationLocked);
+    EXPECT_FALSE(s.rotation_locked());
+    f.a = false;
+    tick(s, f);
+    f.a = true;
+    EXPECT_EQ(tick(s, f).event, Command::Event::kRotationLocked);  // a fresh press counts
+}
+
+// --- M6: holds (D4) ------------------------------------------------------------
+
+TEST(OrientationHold, MeasuredOnlyWhenTheWristLagsBeyondItsFrictionBand)
+{
+    Config cfg;
+    cfg.rot_hold_band_rad = 2.6 * kDeg;  // 1.5 x 1.7 deg, commission's band
+    const tf2::Quaternion a = kArm.getRotation();
+    for (const double lag_deg : {1.5, 10.0}) {
+        Feed f;
+        Session s = start(f, cfg);
+        engaged(s, f);
+        const tf2::Transform arm(tf2::Quaternion(tf2::Vector3(1, 0, 0), lag_deg * kDeg) * a,
+                                 kArm.getOrigin());
+        f.grip(false);
+        const Command c = tick(s, f, arm);
+        ASSERT_EQ(c.act, Command::Act::kHold);
+        const double kept = between(c.eq.getRotation(), a);
+        if (lag_deg < 2.6) {
+            EXPECT_NEAR(kept, 0.0, 1e-9) << "within the band: commanded";
+        } else {
+            EXPECT_NEAR(between(c.eq.getRotation(), arm.getRotation()), 0.0, 1e-9)
+                << "beyond it: measured";
+        }
+    }
+}
+
+TEST(OrientationHold, NoRatchetOverTwentyClutchCycles)
+{
+    Config cfg;
+    cfg.rot_hold_band_rad = 2.6 * kDeg;
+    Feed f;
+    Session s = start(f, cfg);
+    calibrate(s, f, 0.0);
+    // The wrist rests 1.5 deg off, alternately either way, as friction leaves it.
+    for (int i = 0; i < 20; ++i) {
+        const double off = (i % 2 ? 1.5 : -1.5) * kDeg;
+        const tf2::Transform arm(tf2::Quaternion(tf2::Vector3(0, 1, 0), off) * kArm.getRotation(),
+                                 kArm.getOrigin());
+        f.grip(true);
+        tick(s, f, arm);
+        f.grip(false);
+        const Command c = tick(s, f, arm);
+        ASSERT_EQ(c.act, Command::Act::kHold);
+        ASSERT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), 0.0, 1e-9) << i;
+    }
+}
+
+// --- M6: the gripper -------------------------------------------------------------
+
+TEST(Gripper, TheTriggerTogglesInReadyAndEngaged)
+{
+    using G = Command::Gripper;
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);  // READY
+    f.trigger = 0.75;
+    EXPECT_EQ(tick(s, f).gripper, G::kClose);
+    f.trigger = 0.5;  // still held (above release)
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);
+    f.trigger = 0.2;
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);
+    f.trigger = 0.8;
+    EXPECT_EQ(tick(s, f).gripper, G::kOpen);
+    f.trigger = 0.0;
+    tick(s, f);
+    f.grip(true);  // ENGAGED
+    ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
+    f.trigger = 1.0;
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.gripper, G::kClose);
+    EXPECT_EQ(c.act, Command::Act::kPublish);  // and the arm still follows
+    EXPECT_TRUE(s.hand_closed());
+}
+
+TEST(Gripper, HysteresisStopsChatter)
+{
+    using G = Command::Gripper;
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    int asks = 0;
+    for (double v : {0.69, 0.5, 0.65, 0.71, 0.4, 0.69, 0.35, 0.68, 0.31, 0.7}) {
+        f.trigger = v;
+        asks += tick(s, f).gripper != G::kNone;
+    }
+    EXPECT_EQ(asks, 1);  // only the 0.71: it never fell to 0.3 after
+}
+
+TEST(Gripper, NothingWhileCalibratingNorFromAPressHeldThrough)
+{
+    using G = Command::Gripper;
+    Feed f;
+    Session s = start(f);
+    f.trigger = 1.0;
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);
+    calibrate(s, f, 0.0);  // the trigger stays pressed throughout
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);
+    f.trigger = 0.0;
+    tick(s, f);
+    f.trigger = 1.0;
+    EXPECT_EQ(tick(s, f).gripper, G::kClose);
+}
+
+TEST(Gripper, NothingOnAFaultyFrameNorAfterIt)
+{
+    using G = Command::Gripper;
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.trigger = 1.0;
+    const Command stale = s.tick(f.stall(1.0), kArm);
+    EXPECT_TRUE(stale.fault);
+    EXPECT_EQ(stale.gripper, G::kNone);
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);  // fresh again, the trigger still down
+    f.tracked = false;                        // a press on an untracked frame
+    f.trigger = 0.0;
+    tick(s, f);
+    f.trigger = 1.0;
+    EXPECT_EQ(tick(s, f).gripper, G::kNone);
+    f.tracked = true;
+    f.trigger = 0.0;
+    tick(s, f);
+    f.trigger = 1.0;
+    EXPECT_EQ(tick(s, f).gripper, G::kClose);  // released and pressed on good frames
+}
+
+TEST(Gripper, AHandClosedAtStartOpensFirst)
+{
+    Feed f;
+    Session s(Config{}, kArm, f.session, f.resets, true);
+    calibrate(s, f, 0.0);
+    f.trigger = 1.0;
+    EXPECT_EQ(tick(s, f).gripper, Command::Gripper::kOpen);
 }
