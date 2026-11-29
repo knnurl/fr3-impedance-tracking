@@ -29,8 +29,8 @@ The arm can stay off, or held. Only the bridge and the page run.
 6. Enter VR. Put the headset on its stand with the right controller lying still in its view.
 7. **Link and tracking noise (M1), 10 minutes on the stand.** Leave everything untouched. Then pick the controller up and hold it as still as you can for 15 s, then put it back. Stop the bag (Ctrl-C).
 8. **Does the session survive on the stand?** During the same 10 minutes, watch `visibility` and `tracked` in `ros2 topic echo /teleop_bridge/xr_input`. If the session pauses when the headset is put down, `--awake` did not work on this firmware: cover the proximity sensor instead (see `quest_usb.sh`). Count `tracked: false` blips while the controller is still and in view. The node treats each blip as a fault, so frequent blips would need a debounce.
-9. **Grip mapping.** Squeezing the grip moves `squeeze` from 0 to 1 and back. The trigger, A, B and the stick each show in their own fields. The page counts presses with the node's 0.6 / 0.3 hysteresis.
-10. **Vibration.** With teleop_node not running, run `ros2 topic pub --once /teleop_node/feedback fr3_teleop/msg/TeleopFeedback "{event: N}"` for N = 1 to 10. Note which patterns cannot be told apart by feel. The page tries `hapticActuators[0].pulse` first, then `vibrationActuator`; if neither exists it shows "no vibration".
+9. **Grip mapping.** Squeezing the grip moves `squeeze` from 0 to 1 and back. The trigger, A, B and the stick each show in their own fields. The page counts presses with the node's 0.6 / 0.3 hysteresis. Turning the controller changes `grip.orientation` smoothly, with no sudden flips while it is held still.
+10. **Vibration.** With teleop_node not running, run `ros2 topic pub --once /teleop_node/feedback fr3_teleop/msg/TeleopFeedback "{event: N}"` for N = 1 to 16 (11 to 16 are the rotation lock and the gripper's results). Note which patterns cannot be told apart by feel. The page tries `hapticActuators[0].pulse` first, then `vibrationActuator`; if neither exists it shows "no vibration".
 11. Run `teleop_metrics` on the bag.
 
 **Pass** when all of these hold:
@@ -80,6 +80,19 @@ The arm can stay off, or held. Only the bridge and the page run.
   - the state rows more than 1.5 ms apart in robot time.
 
   Run this once with the cell viewer open and once without. With no session to judge, `teleop_metrics --state state_*.csv` alone reports just these.
+
+## Part C: orientation and the gripper (M6), after Part B passes
+
+The same rules: the operator's go for every run, someone on the enabling device, commission gains, REC on. START also refuses a wrist too soft for its friction.
+
+| Stage | Do | Pass | Abort if |
+|---|---|---|---|
+| M6a | Rotation on, with `teleop_max_lead_rad` 0.10 and the box at 20 deg tilt / 45 deg twist. Turn the hand slowly about the vertical only | The tool turns the same way about the vertical, and holds on release | a turn the wrong way |
+| M6b | The full rotation, then into each limit and back | Tilt and twist follow the hand. At a limit the tool stops, and turning back moves it at once. A locks and unlocks without a jump | a jump, or a wrist that keeps turning after a hold |
+| M6c | The gripper on a soft object, then the cube | The trigger closes and opens it. Closing on nothing vibrates differently from closing on the part. STOP NOW never opens it | the Hand opening by itself |
+| M6d | A full pick and place: the clip for M7 | Smooth, no buzz, no faults | buzz or ringing |
+
+After each stage, run `teleop_metrics` on the REC bag. `rot_lead_deg` and `rotation` on `/teleop_node/status` show the wrist's lead and the lock.
 
 ## After
 

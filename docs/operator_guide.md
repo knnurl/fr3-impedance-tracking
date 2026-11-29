@@ -196,8 +196,11 @@ Things to know:
   softer gains friction leaves the arm too far behind the hand, and START
   refuses. The panel then prompts each step: drag about
   20 cm along the robot's +X with the grip held, then about 20 cm to its
-  left and up; then squeeze the grip to drive and release it to hold. The
-  controller vibrates at each step. While TELEOP runs, the gains, the speed
+  left and up; then squeeze the grip to drive and release it to hold. Turn
+  the hand to turn the tool (about the robot's axes, through the tool tip);
+  **A** locks the tool's orientation and A again unlocks it. The **trigger**
+  closes the gripper on whatever is between the fingers, and the next press
+  opens it; STOP NOW never opens it. The controller vibrates at each step. While TELEOP runs, the gains, the speed
   slider and every other motion button are locked. A fault (stale, late or
   hidden headset input, a tracking glitch, a recentre) holds the arm and
   shows on the banner: release the grip, then squeeze again. STOP NOW,

@@ -109,29 +109,51 @@ the handler also takes the extra argument that versions before 10.1 pass.
   finite, while TRACK or a grip sequence runs, and at gains friction would
   stall: when `teleop_friction_n` / the softest `k_pos_tool` axis is over
   half the lead cap (the controller's own 150 N/m and the soft preset fail;
-  commission passes).
+  commission passes), or `teleop_friction_nm` / the softest `k_rot_tool`
+  axis over half the 15 deg turn cap.
 - **Calibration first.** Drag the controller about 20 cm along the robot's
   +X, then about 20 cm to its left and up. The first drag finds the headset's
   yaw; the second checks it, and catches a mirrored axis.
 - **Clutch.** While the grip is held, the target is the last pose sent plus
-  the hand's motion since the press, scaled by `teleop_scale`.
+  the hand's motion since the press, scaled by `teleop_scale`, and turned by
+  the hand's turn since the press, about the base's axes through the TCP,
+  scaled by `teleop_rot_scale`. **A** toggles a rotation lock: locked, the
+  tool keeps its orientation and only moves. Toggling re-anchors, so nothing
+  jumps.
 - **Holds by itself** on stale, late, resent or hidden input, a tracking
   jump, a lost controller, a recentre or a new XR session (both mean
-  calibrate again), a stale robot state, or a joint near its stop. A hold
-  publishes where the arm is, in the orientation START set: position-only
-  teleop never changes the wrist. After a fault, release the grip before
-  squeezing again.
+  calibrate again), a stale robot state, a joint near its stop, or a
+  controller that turns faster than a hand can (a tracking flip). A hold
+  publishes where the arm is, in the commanded orientation unless the wrist
+  lags it by more than 1.5 x its friction band (`teleop_friction_nm` /
+  `k_rot`), when it takes the wrist's own: a turning wrist stops, and a
+  wrist resting within friction of its target never ratchets. After a
+  fault, release the grip (and the trigger and A) before pressing again.
 - **Clamps** the target into the workspace box and above the floor, then to
   60 mm ahead of the arm, so the lead bound holds wherever the arm is. What
   the box cuts off is dropped from the mapping: backing the hand off a wall
   moves the arm at once. What the lead cap cuts is kept, so the arm catches
-  up with a fast hand.
+  up with a fast hand. The orientation is the same: cut to the tilt and
+  twist box around START's orientation (`teleop_max_tilt_rad`,
+  `teleop_max_twist_rad`; dropped from the mapping), then to 15 deg from the
+  wrist (`teleop_max_lead_rad`; kept).
 - **Stops by itself** and restores the gains on buzz, when the controller
   leaves ACTIVE, and on shutdown. If TRACK or a grip sequence starts during
   a session (from the command line; the panel prevents it), it stops at
   once, publishing nothing and leaving the gains to that node.
+- **The trigger toggles the Franka Hand**, released or engaged: a press
+  closes an open Hand (`franka_gripper`'s grasp at width 0 with a wide
+  epsilon, so any part counts; 20 N) and opens a closed one. The Hand's
+  width at START says which it is; an unknown width counts as open, so the
+  first press can only grasp. One goal at a time: a newer press cancels the
+  one in flight. STOP, a buzz stop, the controller leaving ACTIVE and a
+  yield cancel a goal in flight, which stops the fingers where they are:
+  nothing but a press opens the Hand. A press while calibrating or on a
+  faulty frame does nothing. The results come back as feedback: closed,
+  closed on nothing (under 3 mm), open, failed.
 - **`~/feedback`** carries each event for the operator's hand, and
-  **`~/status`** carries the state for the panel.
+  **`~/status`** carries the state for the panel (with `lead_mm`,
+  `rot_lead_deg`, `rotation` on or locked, `gripper` and `width_mm`).
 - **`~/target_raw`** is where the hand asked the arm to go each tick, before
   the box and the lead cap cut it, published beside the equilibrium while
   engaged. It is for the record only: REC bags it, and `teleop_metrics`
