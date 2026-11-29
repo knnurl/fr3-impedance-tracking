@@ -86,14 +86,18 @@ from controller_manager_msgs.msg import ControllerState  # noqa: E402
 from controller_manager_msgs.srv import ListControllers  # noqa: E402
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue  # noqa: E402
 from fr3_teleop.msg import TeleopFeedback, XrInput  # noqa: E402
+from franka_msgs.action import Grasp, Move  # noqa: E402
 from franka_msgs.msg import FrankaRobotState  # noqa: E402
 from geometry_msgs.msg import PoseStamped  # noqa: E402
 from lifecycle_msgs.msg import State, TransitionEvent  # noqa: E402
 from rcl_interfaces.srv import SetParameters  # noqa: E402
+from rclpy.action import ActionServer, CancelResponse  # noqa: E402
+from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy  # noqa: E402
+from sensor_msgs.msg import JointState  # noqa: E402
 from std_srvs.srv import Trigger  # noqa: E402
 
 IMP = 'cartesian_impedance_stroke_controller'
@@ -101,6 +105,7 @@ PARAMS = yaml.safe_load(open(PARAMS_YAML))['/**']['ros__parameters']
 OPERATOR_GAINS = [150.0, 150.0, 800.0]       # the controller's own defaults: too soft for teleop
 COMMISSION = [300.0, 300.0, 800.0]           # the panel's commission preset
 FRICTION_N = 6.5                             # the fake arm's breakaway at the TCP, N
+FRICTION_NM = 0.6                            # and its wrist's, Nm
 BASE = PARAMS['BASE_FRAME_ID']
 TOOL_DOWN = (1.0, 0.0, 0.0, 0.0)             # x, y, z, w: the tool pointing down
 OPERATOR_SLEW = 0.05                         # what the fake controller starts with
@@ -130,6 +135,33 @@ def quat_angle_deg(a, b):
     return math.degrees(2.0 * math.acos(min(1.0, abs(float(np.dot(a, b))))))
 
 
+# Quaternions as (x, y, z, w), written out here rather than taken from tf2.
+def q_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array([aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw,
+                     aw * bw - ax * bx - ay * by - az * bz])
+
+
+def q_about(axis, rad):
+    axis = np.asarray(axis, float) / np.linalg.norm(axis)
+    return np.append(axis * math.sin(rad / 2.0), math.cos(rad / 2.0))
+
+
+def q_toward(a, b, max_rad):
+    """a turned toward b along the shortest way, by at most max_rad."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if np.dot(a, b) < 0.0:
+        b = -b
+    half = math.acos(min(1.0, float(np.dot(a, b))))
+    if 2.0 * half <= max_rad or half < 1e-12:
+        return b
+    t = max_rad / (2.0 * half)
+    return (math.sin((1.0 - t) * half) * a + math.sin(t * half) * b) / math.sin(half)
+
+
 class Cell(Node):
     """The arm and its state. The controller slews its own equilibrium (xd)
     toward the published target; the arm follows xd through the spring and
@@ -144,6 +176,10 @@ class Cell(Node):
         self.ee = np.array([0.45, 0.0, 0.35])
         self.xd = self.ee.copy()                 # the controller's slewed equilibrium
         self.quat = list(TOOL_DOWN)
+        self.rot_on = False                      # M6: the wrist follows the equilibrium's turn
+        self.qd = None                           # the controller's slewed orientation
+        self.eq_q = None
+        self.max_rot_lead = 0.0                  # largest angle(eq, wrist) seen on arrival, deg
         self.eq = None
         self.eq_count = 0
         self.eq_log = []                         # (t, target, quat, frame_id, arm at arrival)
@@ -167,6 +203,8 @@ class Cell(Node):
         p, o = msg.pose.position, msg.pose.orientation
         with self.lock:
             self.eq = np.array([p.x, p.y, p.z])
+            self.eq_q = np.array([o.x, o.y, o.z, o.w])
+            self.max_rot_lead = max(self.max_rot_lead, quat_angle_deg(self.eq_q, self.quat))
             self.eq_count += 1
             self.max_lead = max(self.max_lead, float(np.linalg.norm(self.eq - self.ee)))
             self.eq_log.append((time.monotonic(), self.eq.copy(), (o.x, o.y, o.z, o.w),
@@ -188,7 +226,9 @@ class Cell(Node):
 
     def _arm(self):
         slew = self.ctl.slew()
+        slew_rps = self.ctl.slew_rps()
         k = self.ctl.k_pos()
+        k_rot = self.ctl.k_rot()
         now = time.monotonic()
         with self.lock:
             dt, self.t_last = now - self.t_last, now
@@ -202,6 +242,14 @@ class Cell(Node):
                 gap = self.xd[i] - self.ee[i]
                 if abs(gap) > band:
                     self.ee[i] = self.xd[i] - math.copysign(band, gap)
+            if self.rot_on and self.eq_q is not None:
+                # The controller slews its orientation; the wrist sticks until
+                # the spring beats friction, as for position.
+                self.qd = q_toward(self.quat if self.qd is None else self.qd, self.eq_q,
+                                   slew_rps * dt)
+                band = FRICTION_NM / min(k_rot)
+                if math.radians(quat_angle_deg(self.qd, self.quat)) > band:
+                    self.quat = list(q_toward(self.qd, self.quat, band))
             ee, on = self.ee.copy(), self.state_on
             q, dq = list(self.q), list(self.dq)
         if not on:
@@ -234,6 +282,10 @@ class Cell(Node):
         with self.lock:
             return None if self.eq is None else self.eq.copy()
 
+    def wrist(self):
+        with self.lock:
+            return np.array(self.quat), (None if self.eq_q is None else self.eq_q.copy())
+
     def log_since(self, n):
         with self.lock:
             return self.eq_log[n:]
@@ -260,6 +312,88 @@ class Controller(Node):
     def k_pos(self):
         return list(self.get_parameter('k_pos_tool').value)
 
+    def slew_rps(self):
+        return float(self.get_parameter('setpoint_slew_rps').value)
+
+    def k_rot(self):
+        return list(self.get_parameter('k_rot_tool').value)
+
+
+class Hand(Node):
+    """The Franka Hand's actions and width, as franka_gripper serves them.
+
+    Records every goal; the fingers move in 0.3 s (3 s when slow, so a goal
+    can be caught in flight); a cancel stops them where they are; fail makes
+    the next goal abort with that error. part is what sits between the
+    fingers: a grasp stops at its width (0: nothing there).
+    """
+
+    def __init__(self):
+        super().__init__('franka_gripper')
+        self.lock = threading.Lock()
+        self.width = 0.08
+        self.part = 0.04
+        self.fail = ''
+        self.slow = False
+        self.goals = []
+        self.cancelled = 0
+        group = ReentrantCallbackGroup()
+        accept = (lambda _goal: CancelResponse.ACCEPT)
+        self.servers = [
+            ActionServer(self, Grasp, PARAMS['teleop_grasp_action'], self._grasp,
+                         cancel_callback=accept, callback_group=group),
+            ActionServer(self, Move, PARAMS['teleop_move_action'], self._move,
+                         cancel_callback=accept, callback_group=group)]
+        self.js = self.create_publisher(JointState, PARAMS['teleop_gripper_states_topic'], 1)
+        self.create_timer(1.0 / 15.0, self._publish_width, callback_group=group)
+
+    def _publish_width(self):
+        with self.lock:
+            half = self.width / 2.0
+        self.js.publish(JointState(name=['fr3_finger_joint1', 'fr3_finger_joint2'],
+                                   position=[half, half]))
+
+    def _run(self, handle, target, result, feedback):
+        with self.lock:
+            w0, duration = self.width, 3.0 if self.slow else 0.3
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < duration:
+            if handle.is_cancel_requested:
+                handle.canceled()
+                with self.lock:
+                    self.cancelled += 1
+                return result(success=False, error='cancelled')
+            with self.lock:
+                self.width = w0 + (target - w0) * (time.monotonic() - t0) / duration
+                handle.publish_feedback(feedback(current_width=self.width))
+            time.sleep(0.02)
+        with self.lock:
+            self.width = target
+            error, self.fail = self.fail, ''
+        if error:
+            handle.abort()
+            return result(success=False, error=error)
+        handle.publish_feedback(feedback(current_width=target))
+        handle.succeed()
+        return result(success=True, error='')
+
+    def _grasp(self, handle):
+        g = handle.request
+        with self.lock:
+            self.goals.append(('grasp', g.width, g.force, g.epsilon.inner, g.epsilon.outer))
+            part = self.part
+        return self._run(handle, part, Grasp.Result, Grasp.Feedback)
+
+    def _move(self, handle):
+        g = handle.request
+        with self.lock:
+            self.goals.append(('move', g.width, g.speed))
+        return self._run(handle, g.width, Move.Result, Move.Feedback)
+
+    def asked(self):
+        with self.lock:
+            return list(self.goals)
+
 
 class ControllerManager(Node):
     def __init__(self):
@@ -283,6 +417,9 @@ class Headset(Node):
         super().__init__('fake_headset')
         self.lock = threading.Lock()
         self.hand = HAND0.copy()
+        self.q = np.array([0.0, 0.0, 0.0, 1.0])  # the hand's orientation, XR axes
+        self.trigger = 0.0
+        self.a = False
         self.offset = np.zeros(3)                # a tracking shift on top of the hand
         self.squeeze = False
         self.presses = 0
@@ -306,7 +443,10 @@ class Headset(Node):
         m.seq = self.seq
         m.headset_time_ms = (time.monotonic() if sent_s is None else sent_s) * 1000.0
         m.grip.position.x, m.grip.position.y, m.grip.position.z = map(float, hand)
-        m.grip.orientation.w = 1.0
+        (m.grip.orientation.x, m.grip.orientation.y, m.grip.orientation.z,
+         m.grip.orientation.w) = map(float, self.q)
+        m.trigger = float(self.trigger)
+        m.button_a = bool(self.a)
         m.tracked = self.tracked
         m.squeeze = 1.0 if squeeze else 0.0
         m.squeeze_presses = self.presses
@@ -385,9 +525,9 @@ def main():
 
     rclpy.init()
     ctl = Controller()
-    cell, cm, hs, op = Cell(ctl), ControllerManager(), Headset(), Operator()
-    executor = MultiThreadedExecutor(num_threads=6)
-    for n in (cell, ctl, cm, hs, op):
+    cell, cm, hs, op, hand = Cell(ctl), ControllerManager(), Headset(), Operator(), Hand()
+    executor = MultiThreadedExecutor(num_threads=8)
+    for n in (cell, ctl, cm, hs, op, hand):
         executor.add_node(n)
     threading.Thread(target=executor.spin, daemon=True).start()
     node_log = open(os.path.join(log_dir, 'teleop_node.out'), 'w')
@@ -944,17 +1084,222 @@ def main():
               bool(r and r.success), r.message if r else 'no reply')
         call(op.stop)
 
+        # ── M6: orientation, the rotation lock, the Hand ──────────────────
+        n_m6 = cell.eqs()
+        band_rot = math.degrees(FRICTION_NM / min(ctl.k_rot()))
+
+        def turn(axis_xr, deg, seconds):
+            """The hand turns deg about an axis fixed in the room (XR axes)."""
+            n = max(1, int(seconds / 0.01))
+            step = q_about(axis_xr, math.radians(deg) / n)
+            for _ in range(n):
+                with hs.lock:
+                    hs.q = q_mul(step, hs.q)
+                time.sleep(0.01)
+
+        def trigger():
+            """One press and release of the trigger."""
+            with hs.lock:
+                hs.trigger = 1.0
+            time.sleep(0.15)
+            with hs.lock:
+                hs.trigger = 0.0
+            time.sleep(0.15)
+
+        def press_a():
+            with hs.lock:
+                hs.a = True
+            time.sleep(0.15)
+            with hs.lock:
+                hs.a = False
+            time.sleep(0.15)
+
+        def event_after(k, code, timeout=3.0):
+            return wait_for(lambda: code in op.events[k:], timeout)
+
+        up = [0.0, 1.0, 0.0]                     # XR up: the base's z whatever the yaw
+        with cell.lock:
+            cell.rot_on, cell.qd = True, None
+        ctl.set_parameters([Parameter('k_rot_tool', value=[2.0, 2.0, 2.0])])
+        r = call(op.start)
+        check('START refused at a wrist too soft for friction',
+              r is not None and not r.success and 'wrist friction' in r.message,
+              r.message if r else 'no reply')
+        ctl.set_parameters([Parameter('k_rot_tool', value=[10.0, 10.0, 20.0])])
+        r = call(op.start)
+        check('M6: START with the wrist turning', bool(r and r.success),
+              r.message if r else 'no reply')
+        trigger()                                # while calibrating: ignored
+        calibrate()
+        trigger_while_calibrating = len(hand.asked())
+        check('the trigger does nothing while calibrating', trigger_while_calibrating == 0,
+              str(hand.asked()))
+        grip(True)
+        wait_for(lambda: mode() == 'engaged', 1)
+        turn(up, 20.0, 0.5)
+        time.sleep(1.5)
+        wrist, eq_q = cell.wrist()
+        want = q_mul(q_about([0.0, 0.0, 1.0], math.radians(20.0)), TOOL_DOWN)
+        check('20 deg of hand about up turns the tool 20 deg about the base z',
+              eq_q is not None and quat_angle_deg(eq_q, want) < 0.5,
+              f'{quat_angle_deg(eq_q, want):.2f} deg off')
+        check('and the wrist follows to within its friction band',
+              quat_angle_deg(wrist, eq_q) <= band_rot + 0.1,
+              f'{quat_angle_deg(wrist, eq_q):.2f} deg vs {band_rot:.2f}')
+        check('status: rotation on', op.status.get('rotation') == 'on', str(op.status))
+
+        # The angular lead cap, judged by the wrist on every equilibrium.
+        with cell.lock:
+            cell.max_rot_lead = 0.0
+        turn(up, 50.0, 0.15)                     # 5.8 rad/s: fast, not a glitch
+        time.sleep(3.0)
+        check('the target never leads the wrist by more than 15 deg',
+              8.0 < cell.max_rot_lead <= 15.0 + 0.6,
+              f'max {cell.max_rot_lead:.2f} deg')
+
+        # The twist box: 70 deg so far, 40 more asks for 110; the box holds 90.
+        k = len(op.events)
+        turn(up, 40.0, 0.4)
+        time.sleep(2.0)
+        _, eq_q = cell.wrist()
+        boxed = quat_angle_deg(eq_q, TOOL_DOWN)
+        check('the twist box holds the tool at 90 deg from START',
+              abs(boxed - 90.0) < 0.5 and TeleopFeedback.CLAMP_ON in op.events[k:],
+              f'{boxed:.2f} deg')
+        turn(up, -10.0, 0.2)
+        time.sleep(1.0)
+        _, eq_q = cell.wrist()
+        check('turning back off it moves at once',
+              abs(quat_angle_deg(eq_q, TOOL_DOWN) - 80.0) < 0.5,
+              f'{quat_angle_deg(eq_q, TOOL_DOWN):.2f} deg')
+
+        # The rotation lock (A).
+        k = len(op.events)
+        press_a()
+        check('A locks the rotation', event_after(k, TeleopFeedback.ROTATION_LOCKED)
+              and wait_for(lambda: op.status.get('rotation') == 'locked', 1),
+              str(op.status.get('rotation')))
+        _, held = cell.wrist()
+        p0 = cell.target()
+        turn(up, 20.0, 0.3)
+        move([0.0, 0.0, 0.04], 0.3)              # up: far from every wall
+        time.sleep(1.0)
+        _, eq_q = cell.wrist()
+        check('locked: the hand turns, the tool does not, the arm still moves',
+              quat_angle_deg(eq_q, held) < 0.1 and cell.target()[2] - p0[2] > 0.015,
+              f'{quat_angle_deg(eq_q, held):.2f} deg, {(cell.target()[2] - p0[2]) * 1000:.0f} mm')
+        k = len(op.events)
+        press_a()
+        time.sleep(0.3)
+        _, eq_q = cell.wrist()
+        check('A again unlocks without a jump',
+              TeleopFeedback.ROTATION_UNLOCKED in op.events[k:]
+              and quat_angle_deg(eq_q, held) < 0.1,
+              f'{quat_angle_deg(eq_q, held):.2f} deg')
+
+        # A tracking flip mid-turn: one hold, then silence; the wrist stops.
+        k = len(op.events)
+        with hs.lock:
+            hs.q = q_mul(q_about(up, math.radians(60.0)), hs.q)    # 60 deg in one frame
+        faulted = event_after(k, TeleopFeedback.FAULT, 1.0)
+        time.sleep(0.1)                          # the hold went out before the event
+        n1 = cell.eqs()
+        time.sleep(0.5)
+        _, eq_q = cell.wrist()
+        wrist, _ = cell.wrist()
+        check('a 60 deg flip in one frame is a tracking glitch: it holds, then publishes nothing',
+              faulted and 'turned' in op.state()[1] and cell.eqs() == n1 and mode() == 'ready',
+              f'{cell.eqs() - n1} msgs after, {op.state()}')
+        check('and the wrist stops within its friction band of the hold',
+              quat_angle_deg(wrist, eq_q) <= band_rot + 0.1,
+              f'{quat_angle_deg(wrist, eq_q):.2f} deg')
+
+        # The Hand. Released (READY): the trigger still works there.
+        grip(False)
+        k = len(op.events)
+        trigger()
+        check('the trigger closes the Hand: a grasp at any width, 20 N',
+              event_after(k, TeleopFeedback.GRIPPER_CLOSED)
+              and hand.asked()[-1] == ('grasp', 0.0, 20.0, 0.005, 0.08),
+              str(hand.asked()[-1:]))
+        check('status: gripper closed, at the part',
+              wait_for(lambda: op.status.get('gripper') == 'closed'
+                       and op.status.get('width_mm') == '40.0', 1.5), str(op.status))
+        k = len(op.events)
+        trigger()
+        check('again opens it', event_after(k, TeleopFeedback.GRIPPER_OPENED)
+              and hand.asked()[-1] == ('move', 0.08, 0.1), str(hand.asked()[-1:]))
+        with hand.lock:
+            hand.part = 0.0
+        k = len(op.events)
+        trigger()
+        check('closing on nothing says so', event_after(k, TeleopFeedback.GRIPPER_EMPTY),
+              str(op.events[k:]))
+        trigger()
+        event_after(k, TeleopFeedback.GRIPPER_OPENED)
+        with hand.lock:
+            hand.part, hand.fail = 0.04, 'object lost'
+        k = len(op.events)
+        trigger()
+        check('a failed grasp is reported with its error',
+              event_after(k, TeleopFeedback.GRIPPER_FAILED)
+              and wait_for(lambda: op.status.get('gripper') == 'failed', 1.5),
+              str(op.events[k:]))
+
+        # A press on a stale frame does nothing, then or later.
+        trigger()                                # the toggle thinks closed: this opens
+        time.sleep(0.6)
+        n_goals = len(hand.asked())
+        with hs.lock:
+            hs.on = False                        # the frames stop
+        time.sleep(0.4)
+        with hs.lock:
+            hs.trigger = 1.0
+            hs.on = True                         # back, with the trigger already down
+        time.sleep(0.4)
+        with hs.lock:
+            hs.trigger = 0.0
+        time.sleep(0.3)
+        check('a press held through a fault does nothing', len(hand.asked()) == n_goals,
+              str(hand.asked()[n_goals:]))
+
+        # STOP during a slow grasp cancels it and never opens the Hand.
+        with hand.lock:
+            hand.slow = True
+        trigger()                                # a close, 3 s long
+        time.sleep(1.0)
+        n_goals = len(hand.asked())
+        r = call(op.stop)
+        time.sleep(1.0)
+        with hand.lock:
+            width, cancelled = hand.width, hand.cancelled
+        check('STOP cancels a grasp in flight and never opens the Hand',
+              bool(r and r.success) and cancelled == 1 and len(hand.asked()) == n_goals
+              and hand.asked()[-1][0] == 'grasp' and width < 0.075,
+              f'cancelled {cancelled}, goals after STOP {hand.asked()[n_goals:]}, '
+              f'width {width * 1000:.0f} mm')
+        with hand.lock:
+            hand.slow = False
+        with cell.lock:
+            cell.rot_on = False
+
         wanted = {TeleopFeedback.STARTED, TeleopFeedback.DRAG_ACCEPTED, TeleopFeedback.CALIBRATED,
                   TeleopFeedback.ENGAGED, TeleopFeedback.RELEASED, TeleopFeedback.FAULT,
-                  TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF, TeleopFeedback.STOPPED}
+                  TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF, TeleopFeedback.STOPPED,
+                  TeleopFeedback.ROTATION_LOCKED, TeleopFeedback.ROTATION_UNLOCKED,
+                  TeleopFeedback.GRIPPER_CLOSED, TeleopFeedback.GRIPPER_EMPTY,
+                  TeleopFeedback.GRIPPER_OPENED, TeleopFeedback.GRIPPER_FAILED}
         check('feedback reports every kind of event the run produced',
               wanted <= set(op.events), f'missing {sorted(wanted - set(op.events))}')
         log = cell.log_since(0)
         frames = {e[3] for e in log}
-        worst = max((quat_angle_deg(e[2], TOOL_DOWN) for e in log), default=0.0)
-        check(f'every equilibrium is in {BASE} with the tool still pointing down',
+        worst = max((quat_angle_deg(e[2], TOOL_DOWN) for e in log[:n_m6]), default=0.0)
+        check(f'every equilibrium is in {BASE}, the tool pointing down until M6 turns it',
               frames == {BASE} and worst < 0.5,
-              f'{len(log)} msgs, frames {frames}, worst {worst:.2f} deg')
+              f'{len(log)} msgs, frames {frames}, worst {worst:.2f} deg before M6')
+        norms = [abs(float(np.linalg.norm(e[2])) - 1.0) for e in log]
+        check('every equilibrium orientation is a unit quaternion', max(norms) < 1e-6,
+              f'worst |q| - 1 = {max(norms):.2e}')
         raw_frames = {e[2] for e in cell.raw_since(0)}
         check(f'every raw target is in {BASE}', raw_frames == {BASE},
               f'{cell.raws()} msgs, frames {raw_frames}')
