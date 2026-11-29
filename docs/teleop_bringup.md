@@ -89,7 +89,7 @@ The same rules: the operator's go for every run, someone on the enabling device,
 |---|---|---|---|
 | M6a | Rotation on, with `teleop_max_lead_rad` 0.10 and the box at 20 deg tilt / 45 deg twist. Turn the hand slowly about the vertical only | The tool turns the same way about the vertical, and holds on release | a turn the wrong way |
 | M6b | The full rotation, then into each limit and back | Tilt and twist follow the hand. At a limit the tool stops, and turning back moves it at once. A locks and unlocks without a jump | a jump, or a wrist that keeps turning after a hold |
-| M6c | The gripper on a soft object, then the cube | The trigger closes and opens it. Closing on nothing vibrates differently from closing on the part. STOP NOW never opens it | the Hand opening by itself |
+| M6c | The gripper on a soft object, then the cube | The trigger closes and opens it. Closing on nothing vibrates differently from closing on the part. STOP NOW never opens it. START opens it only when its width is unknown | the Hand opening by itself at any other time |
 | M6d | A full pick and place: the clip for M7 | Smooth, no buzz, no faults | buzz or ringing |
 
 After each stage, run `teleop_metrics` on the REC bag. `rot_lead_deg` and `rotation` on `/teleop_node/status` show the wrist's lead and the lock.

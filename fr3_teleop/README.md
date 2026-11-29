@@ -144,12 +144,13 @@ the handler also takes the extra argument that versions before 10.1 pass.
 - **The trigger toggles the Franka Hand**, released or engaged: a press
   closes an open Hand (`franka_gripper`'s grasp at width 0 with a wide
   epsilon, so any part counts; 20 N) and opens a closed one. The Hand's
-  width at START says which it is; an unknown width counts as open, so the
-  first press can only grasp. One goal at a time: a newer press cancels the
-  one in flight. STOP, a buzz stop, the controller leaving ACTIVE and a
-  yield cancel a goal in flight, which stops the fingers where they are:
-  nothing but a press opens the Hand. A press while calibrating or on a
-  faulty frame does nothing. The results come back as feedback: closed,
+  width at START says which it is; an unknown width counts as closed and
+  START opens the Hand, so shut fingers never run into a part, and the first
+  press closes it. One goal at a time: a newer press cancels the one in
+  flight. STOP, a buzz stop, the controller leaving ACTIVE and a yield
+  cancel a goal in flight, which stops the fingers where they are: only a
+  press, or START with the width unknown, opens the Hand. A press while
+  calibrating or on a faulty frame does nothing. The results come back as feedback: closed,
   closed on nothing (under 3 mm), open, failed.
 - **`~/feedback`** carries each event for the operator's hand, and
   **`~/status`** carries the state for the panel (with `lead_mm`,

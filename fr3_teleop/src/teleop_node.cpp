@@ -923,14 +923,16 @@ private:
         cfg.trigger_engage = params_.trigger_engage;
         cfg.trigger_release = params_.trigger_release;
         // The first trigger press asks for the other state. A Hand whose
-        // width is unknown counts as open: a close on a closed Hand only
-        // grasps again, while an open on an unknown one could drop a part.
+        // width is unknown counts as closed and is opened below, so shut
+        // fingers never run into the part; the first press then closes it.
         bool hand_closed = false;
+        bool open_hand = false;
         {
             std::lock_guard<std::mutex> lock(hand_mutex_);
             const bool known = std::isfinite(hand_width_) &&
                                std::chrono::steady_clock::now() - hand_width_arrival_ < 1s;
             hand_closed = known && hand_width_ < params_.open_width_m - 0.005;
+            open_hand = !known;
             hand_state_ = known ? (hand_closed ? "closed" : "open") : "unknown";
         }
         const teleop_law::Input now = latest_input();
@@ -941,6 +943,10 @@ private:
         starting_ = false;
         set_state(mode_name(last_mode_), "drag along the robot's +X", DiagnosticStatus::OK);
         send_feedback(TeleopFeedback::STARTED, "calibrate: drag along the robot's +X");
+        if (open_hand) {
+            RCLCPP_INFO(get_logger(), "The Hand's width is unknown: opening it.");
+            send_hand(false);
+        }
         RCLCPP_INFO(
             get_logger(),
             "TELEOP: slew %.3f m/s, scale %.2f, box x [%.2f, %.2f] y [%.2f, %.2f] z "

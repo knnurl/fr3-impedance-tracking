@@ -335,6 +335,7 @@ class Hand(Node):
         self.part = 0.04
         self.fail = ''
         self.slow = False
+        self.silent = False                  # no width on the topic: unknown
         self.goals = []
         self.cancelled = 0
         group = ReentrantCallbackGroup()
@@ -349,6 +350,8 @@ class Hand(Node):
 
     def _publish_width(self):
         with self.lock:
+            if self.silent:
+                return
             half = self.width / 2.0
         self.js.publish(JointState(name=['fr3_finger_joint1', 'fr3_finger_joint2'],
                                    position=[half, half]))
@@ -1280,6 +1283,28 @@ def main():
               f'width {width * 1000:.0f} mm')
         with hand.lock:
             hand.slow = False
+
+        # A Hand whose width is unknown at START counts as closed and is
+        # opened, so shut fingers never run into a part; the first press closes.
+        with hand.lock:
+            hand.silent = True
+        time.sleep(1.2)                          # the last width it heard goes stale
+        n_goals, k = len(hand.asked()), len(op.events)
+        r = call(op.start)
+        check('START opens a Hand whose width is unknown',
+              bool(r and r.success) and event_after(k, TeleopFeedback.GRIPPER_OPENED)
+              and hand.asked()[n_goals:] == [('move', 0.08, 0.1)],
+              f'goals {hand.asked()[n_goals:]}, events {op.events[k:]}')
+        calibrate()
+        k = len(op.events)
+        trigger()
+        check('and the first press then closes it',
+              event_after(k, TeleopFeedback.GRIPPER_CLOSED)
+              and [g[0] for g in hand.asked()[n_goals:]] == ['move', 'grasp'],
+              str(hand.asked()[n_goals:]))
+        call(op.stop)
+        with hand.lock:
+            hand.silent = False
         with cell.lock:
             cell.rot_on = False
 
