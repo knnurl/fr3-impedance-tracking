@@ -174,6 +174,8 @@ class LiveBackend:
             c.stop_after()
         elif name == 'record':
             c._thread('record', c.toggle_record)
+        elif name == 'episode':
+            c._thread('episode', c.episode_click)    # beside a running command, like REC
         elif name == 'policy':
             self.set_param('over_lead', a[0])
             threading.Thread(target=c.write_policy, args=(a[0],), daemon=True).start()
@@ -194,6 +196,7 @@ class LiveBackend:
         """the Tk panel's on_close: never leave the arm compliant behind a closed window."""
         import core
         self.cell.recorder.stop()
+        self.cell.episode.stop()
         result = core.release_if_active(self.n, self.cell.say)
         st = self.n.state()
         age = float('inf') if st is None else st[5]

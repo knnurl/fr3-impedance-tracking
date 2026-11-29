@@ -560,6 +560,12 @@ class MainWindow(QMainWindow):
         self.rec.mousePressEvent = lambda _e: self.on_press('record')
         self.rec.setToolTip('Record a rosbag (auto-named in the day log folder)')
         h.addWidget(self.rec)
+        # The ACT collector's one button: first click records an episode,
+        # the second closes the Hand, stops and opens it (actions.episode_click).
+        self.ep_chip = Chip('EPISODE')
+        self.ep_chip.setCursor(Qt.PointingHandCursor)
+        self.ep_chip.mousePressEvent = lambda _e: self.on_press('episode')
+        h.addWidget(self.ep_chip)
         return bar
 
     def _build_banner(self):
@@ -1472,6 +1478,10 @@ class MainWindow(QMainWindow):
         rec = s.recording
         self.rec.set('off' if rec is None else f'{int(rec // 60):02d}:{int(rec % 60):02d}',
                      'normal' if rec is None else 'active')
+        ep, n = s.episode, '?' if s.episode_index is None else s.episode_index
+        self.ep_chip.set(f'start #{n}' if ep is None else
+                         f'#{n}  {int(ep // 60):02d}:{int(ep % 60):02d}  grasp & stop',
+                         'normal' if ep is None else 'active')
 
         b = logic.banner(s, st)
         for w in (self.banner, self.banner_title, self.banner_detail):

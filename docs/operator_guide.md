@@ -119,8 +119,10 @@ Seven chips, always the same and in the same place:
 | VISION | pose age, the pose source, and the depth check when one runs |
 | GATE | the robot-state gate: `open`, `blocked`, `paused`, `off` or `reflex` |
 
-Then **CALIB** (hand-eye residuals; click for details) and **REC** (click
-to start or stop a rosbag). A **MOCK** badge shows in mock mode.
+Then **CALIB** (hand-eye residuals; click for details), **REC** (click
+to start or stop a rosbag) and **EPISODE** (click to record an ACT
+demonstration, click again to grasp and stop; see Recording ACT episodes).
+A **MOCK** badge shows in mock mode.
 
 Below the bar, the **banner** shows the single highest-priority fault, or
 READY and the mode. When a robot error can be cleared, it offers
@@ -334,6 +336,49 @@ It writes `state_<time>.csv` (and a `.json` with the inertia and frame
 data) to `$FR3_LOG_DIR/YYYY-MM-DD/`, or to a dated folder in the current
 directory when `FR3_LOG_DIR` is unset; `-p out:=<path>` overrides both. It
 only subscribes; it publishes and calls nothing.
+
+## Recording ACT episodes
+
+**EPISODE** works like the single button of the kinesthetic ACT collector
+(`fr3_act/act_data_collector.py`), but for demonstrations driven with
+TELEOP:
+
+1. **Click 1** starts the episode. Two things are recorded:
+   - into `joints/`, a bag of `/joint_states`, `/franka_gripper/joint_states`,
+     the equilibrium and the teleop target before the limits;
+   - into `images/`, the ZED's frames, which `zed_stream` writes.
+
+   If no frame arrives within 2 s, the episode is discarded and its folder
+   deleted. Then check that `zed_stream` is running (the launch starts it
+   with `view:=true zed:=true`) and that no other program holds the ZED.
+2. Drive the arm to the cube with TELEOP.
+3. **Click 2**, in order:
+   - closes the Hand to 52 mm at 0.4 m/s, so it stops on the cube;
+   - stops the recording 0.2 s later;
+   - opens the Hand to 80 mm.
+
+   The log gives the episode's length, frame count and frame rate.
+4. Drive the arm back to the start yourself. The kinesthetic collector
+   moves the arm home after each episode; EPISODE does not, because that
+   would end TELEOP, and every episode would then need a new headset
+   calibration.
+
+The chip shows the next episode's number, or the number and running time
+of the one recording. While grip_node runs a sequence, click 2 stops the
+recording but leaves the Hand alone.
+
+Each episode is a folder `episode_NNNN_<date>_<time>` in
+`~/act_recordings_teleop`, or in `$FR3_EPISODE_DIR` if set. The numbers
+carry on from the highest one already in the folder. The layout is the
+kinesthetic collector's, so its converter reads the folders unchanged:
+
+```bash
+python3 ~/act_recordings/data_preprocess.py --recordings ~/act_recordings_teleop \
+    --out ~/act_dataset_teleop
+```
+
+Never pass `--out ~/act_dataset`: the converter numbers its output from 0
+and would overwrite the kinesthetic dataset.
 
 ## Trying it without a robot
 
