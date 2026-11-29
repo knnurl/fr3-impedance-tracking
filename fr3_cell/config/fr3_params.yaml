@@ -134,6 +134,29 @@
     teleop_calib_axis_tol_rad: 0.35     # rad, 20 deg; the second drag must head this close to the robot's left (+Y)
     teleop_calib_rise_min_rad: 0.35     # rad, 20 deg; and climb at least this much, so a vertical mirror shows
     teleop_calib_rise_max_rad: 1.22     # rad, 70 deg; and at most this much, so its heading still means something
+    # M6: orientation. The hand's turn since the grip press turns the tool about the base axes through the TCP.
+    teleop_rot_scale: 1.0               # tool angle per hand angle, (0, 1]; precision comes from re-grabbing
+    teleop_max_tilt_rad: 0.785          # rad, 45 deg; the tool axis's tilt from START's, (0, 1.05]
+    teleop_max_twist_rad: 1.571         # rad, 90 deg either way about the tool axis from START's, (0, pi]
+    teleop_max_lead_rad: 0.26           # rad, 15 deg; target-to-wrist cap = TRACK's. At most 0.26
+    teleop_max_hand_rate_rps: 10.0      # rad/s between frames; a hand turns a few rad/s, a tracking flip faster
+    teleop_hand_turn_slack_rad: 0.1     # rad added to that, for tracking noise
+    # Wrist friction (docs/tracking.md, 09-22). START refuses F / min(k_rot) over half the turn cap;
+    # a hold keeps the commanded orientation while the wrist is within 1.5 F / min(k_rot) of it.
+    teleop_friction_nm: 0.6             # Nm
+    # M6: the trigger toggles the Franka Hand (franka_gripper actions); STOP never opens it.
+    teleop_trigger_engage: 0.7          # trigger value that counts as a press
+    teleop_trigger_release: 0.3         # and as a release
+    teleop_grasp_action: /franka_gripper/grasp
+    teleop_move_action: /franka_gripper/move
+    teleop_gripper_states_topic: /franka_gripper/joint_states
+    teleop_grasp_force_n: 20.0          # N, as grip_force_n; (0, 70]
+    teleop_grasp_speed_mps: 0.05        # m/s, as grip_node
+    teleop_grasp_epsilon_inner_m: 0.005 # m; a grasp at width 0 succeeds at any width up to the outer epsilon:
+    teleop_grasp_epsilon_outer_m: 0.08  # m;   teleop does not know the part's width
+    teleop_grasp_empty_m: 0.003         # m; a grasp that ends under this closed on nothing
+    teleop_open_width_m: 0.08           # m, fully open
+    teleop_open_speed_mps: 0.1          # m/s, as grip_node's move
 
     # --- GRIP (cell/grip_node.py) ------------------------------------------
     # The panel's GRIP grips a marked cube with the Franka Hand on the

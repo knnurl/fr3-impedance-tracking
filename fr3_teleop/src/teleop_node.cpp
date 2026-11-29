@@ -36,6 +36,12 @@
 //     START refuses gains so soft that friction would stall the arm.
 //   * ONE WRITER. START refuses while TRACK or a grip sequence runs, and a
 //     session that finds one running stops at once (see yield_to).
+//   * THE HAND. The law decides open or close from the trigger; this node
+//     sends the franka_gripper action without waiting for it, one goal at a
+//     time (a new press cancels the goal in flight). STOP, a buzz stop, the
+//     controller leaving ACTIVE and a yield cancel a goal in flight, which
+//     stops the fingers where they are: nothing here ever opens the Hand
+//     except a press asking it to.
 //
 // Subscriptions only store the latest message and its arrival; all work
 // happens in the timer - except the buzz meter, which must see every 1 kHz
@@ -47,6 +53,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -57,12 +64,17 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/exceptions.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <diagnostic_msgs/msg/key_value.hpp>
+#include <franka_msgs/action/grasp.hpp>
+#include <franka_msgs/action/move.hpp>
 #include <franka_msgs/msg/franka_robot_state.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <lifecycle_msgs/msg/transition_event.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -77,6 +89,8 @@ using controller_manager_msgs::srv::ListControllers;
 using diagnostic_msgs::msg::DiagnosticStatus;
 using fr3_teleop::msg::TeleopFeedback;
 using fr3_teleop::msg::XrInput;
+using franka_msgs::action::Grasp;
+using franka_msgs::action::Move;
 using std_srvs::srv::Trigger;
 using teleop_law::Command;
 using teleop_law::Session;
@@ -116,6 +130,25 @@ struct Params
     double calib_rise_max_rad{1.22};
     double friction_n{6.5};
     std::string track_status_topic, grip_status_topic;
+    // Orientation (M6).
+    double rot_scale{1.0};
+    double max_tilt_rad{0.785};
+    double max_twist_rad{1.571};
+    double max_lead_rad{0.26};
+    double max_hand_rate_rps{10.0};
+    double hand_turn_slack_rad{0.1};
+    double friction_nm{0.6};
+    // The trigger and the Franka Hand (M6).
+    double trigger_engage{0.7};
+    double trigger_release{0.3};
+    std::string grasp_action, move_action, gripper_states_topic;
+    double grasp_force_n{20.0};
+    double grasp_speed_mps{0.05};
+    double grasp_epsilon_inner_m{0.005};
+    double grasp_epsilon_outer_m{0.08};
+    double grasp_empty_m{0.003};
+    double open_width_m{0.08};
+    double open_speed_mps{0.1};
 };
 
 // The feedback message's code for a law event; 0 for none.
@@ -256,6 +289,27 @@ public:
                 other_options));
         }
 
+        // The Franka Hand: its width (15 Hz from its own node), and its two
+        // actions, whose replies come on their own group so a slow Hand never
+        // holds up the tick.
+        hand_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::SubscriptionOptions hand_options;
+        hand_options.callback_group = hand_group_;
+        width_sub_ = create_subscription<sensor_msgs::msg::JointState>(
+            params_.gripper_states_topic, rclcpp::QoS(1).best_effort(),
+            [this](sensor_msgs::msg::JointState::SharedPtr msg) {
+                if (msg->position.size() < 2) {
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(hand_mutex_);
+                hand_width_ = msg->position[0] + msg->position[1];
+                hand_width_arrival_ = std::chrono::steady_clock::now();
+            },
+            hand_options);
+        grasp_client_ =
+            rclcpp_action::create_client<Grasp>(this, params_.grasp_action, hand_group_);
+        move_client_ = rclcpp_action::create_client<Move>(this, params_.move_action, hand_group_);
+
         eq_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(params_.equilibrium_topic,
                                                                     rclcpp::QoS(1));
         // The hand's target before the box and the lead cap, for the record.
@@ -374,6 +428,25 @@ private:
         get("teleop_friction_n", p.friction_n);
         get("teleop_track_status_topic", p.track_status_topic);
         get("teleop_grip_status_topic", p.grip_status_topic);
+        get("teleop_rot_scale", p.rot_scale);
+        get("teleop_max_tilt_rad", p.max_tilt_rad);
+        get("teleop_max_twist_rad", p.max_twist_rad);
+        get("teleop_max_lead_rad", p.max_lead_rad);
+        get("teleop_max_hand_rate_rps", p.max_hand_rate_rps);
+        get("teleop_hand_turn_slack_rad", p.hand_turn_slack_rad);
+        get("teleop_friction_nm", p.friction_nm);
+        get("teleop_trigger_engage", p.trigger_engage);
+        get("teleop_trigger_release", p.trigger_release);
+        get("teleop_grasp_action", p.grasp_action);
+        get("teleop_move_action", p.move_action);
+        get("teleop_gripper_states_topic", p.gripper_states_topic);
+        get("teleop_grasp_force_n", p.grasp_force_n);
+        get("teleop_grasp_speed_mps", p.grasp_speed_mps);
+        get("teleop_grasp_epsilon_inner_m", p.grasp_epsilon_inner_m);
+        get("teleop_grasp_epsilon_outer_m", p.grasp_epsilon_outer_m);
+        get("teleop_grasp_empty_m", p.grasp_empty_m);
+        get("teleop_open_width_m", p.open_width_m);
+        get("teleop_open_speed_mps", p.open_speed_mps);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
         const std::pair<const char *, double> must_be_positive[] = {
@@ -390,7 +463,13 @@ private:
             {"teleop_setpoint_slew_rps", p.slew_rps},
             {"teleop_damping_ratio_max", p.damping_ratio_max},
             {"teleop_calib_min_m", p.calib_min_m},
-            {"teleop_friction_n", p.friction_n}};
+            {"teleop_friction_n", p.friction_n},
+            {"teleop_max_hand_rate_rps", p.max_hand_rate_rps},
+            {"teleop_hand_turn_slack_rad", p.hand_turn_slack_rad},
+            {"teleop_friction_nm", p.friction_nm},
+            {"teleop_grasp_epsilon_inner_m", p.grasp_epsilon_inner_m},
+            {"teleop_grasp_epsilon_outer_m", p.grasp_epsilon_outer_m},
+            {"teleop_grasp_empty_m", p.grasp_empty_m}};
         for (const auto &[name, v] : must_be_positive) {
             if (!positive(v)) {
                 throw std::runtime_error(std::string(name) + " must be finite and positive");
@@ -441,6 +520,41 @@ private:
         if (!std::isfinite(p.joint_margin_rad) || p.joint_margin_rad < 0.0 ||
             p.joint_margin_rad > 0.5) {
             throw std::runtime_error("teleop_joint_margin_rad must be in [0, 0.5]");
+        }
+        // Orientation: as for position, a scale over 1 would amplify tremor,
+        // and the lead cap is TRACK's ceiling.
+        if (!(p.rot_scale > 0.0 && p.rot_scale <= 1.0)) {
+            throw std::runtime_error("teleop_rot_scale must be in (0, 1]");
+        }
+        if (!(p.max_tilt_rad > 0.0 && p.max_tilt_rad <= 1.05)) {
+            throw std::runtime_error("teleop_max_tilt_rad must be in (0, 1.05] (60 deg)");
+        }
+        if (!(p.max_twist_rad > 0.0 && p.max_twist_rad <= M_PI)) {
+            throw std::runtime_error("teleop_max_twist_rad must be in (0, pi]");
+        }
+        if (!(p.max_lead_rad > 0.0 && p.max_lead_rad <= 0.26)) {
+            throw std::runtime_error("teleop_max_lead_rad must be in (0, 0.26] (TRACK's cap)");
+        }
+        if (!(p.trigger_release > 0.0 && p.trigger_release < p.trigger_engage &&
+              p.trigger_engage < 1.0)) {
+            throw std::runtime_error(
+                "teleop_trigger_release and teleop_trigger_engage must satisfy 0 < release < "
+                "engage < 1");
+        }
+        // The Franka Hand: 70 N continuous force, 80 mm stroke, 0.1 m/s.
+        if (!(p.grasp_force_n > 0.0 && p.grasp_force_n <= 70.0)) {
+            throw std::runtime_error("teleop_grasp_force_n must be in (0, 70]");
+        }
+        if (!(p.open_width_m > 0.0 && p.open_width_m <= 0.08)) {
+            throw std::runtime_error("teleop_open_width_m must be in (0, 0.08]");
+        }
+        if (!(p.grasp_speed_mps > 0.0 && p.grasp_speed_mps <= 0.1) ||
+            !(p.open_speed_mps > 0.0 && p.open_speed_mps <= 0.1)) {
+            throw std::runtime_error(
+                "teleop_grasp_speed_mps and teleop_open_speed_mps must be in (0, 0.1]");
+        }
+        if (!(p.grasp_empty_m < p.open_width_m)) {
+            throw std::runtime_error("teleop_grasp_empty_m must be under teleop_open_width_m");
         }
     }
 
@@ -558,6 +672,10 @@ private:
         }
         const auto &m = *latest_input_;
         in.grip_xr = tf2::Vector3(m.grip.position.x, m.grip.position.y, m.grip.position.z);
+        in.grip_q_xr = tf2::Quaternion(m.grip.orientation.x, m.grip.orientation.y,
+                                       m.grip.orientation.z, m.grip.orientation.w);
+        in.trigger = m.trigger;
+        in.button_a = m.button_a;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
         in.squeeze = m.squeeze;
@@ -709,6 +827,19 @@ private:
                           params_.max_lead_m * 1000.0);
             return why;
         }
+        // The same for the wrist: its friction leaves the tool up to
+        // friction_nm / k_rot off the target orientation.
+        const double kr_min = std::min({k_rot.x(), k_rot.y(), k_rot.z()});
+        if (!(kr_min > 0.0 && params_.friction_nm / kr_min <= 0.5 * params_.max_lead_rad)) {
+            char why[240];
+            std::snprintf(why, sizeof(why),
+                          "the gains in force are too soft for teleop: wrist friction (%.1f Nm) "
+                          "alone leaves the tool up to %.1f deg off at k_rot %.0f Nm/rad, over "
+                          "half the %.0f deg turn cap - apply commission or stiffer",
+                          params_.friction_nm, params_.friction_nm / kr_min * 180.0 / M_PI, kr_min,
+                          params_.max_lead_rad * 180.0 / M_PI);
+            return why;
+        }
         {
             std::lock_guard<std::mutex> lock(control_mutex_);
             if (start_aborted_) {
@@ -780,8 +911,30 @@ private:
         cfg.calib_axis_tol_rad = params_.calib_axis_tol_rad;
         cfg.calib_rise_min_rad = params_.calib_rise_min_rad;
         cfg.calib_rise_max_rad = params_.calib_rise_max_rad;
+        cfg.rot_scale = params_.rot_scale;
+        cfg.max_tilt_rad = params_.max_tilt_rad;
+        cfg.max_twist_rad = params_.max_twist_rad;
+        cfg.max_lead_rad = params_.max_lead_rad;
+        cfg.max_hand_rate_rps = params_.max_hand_rate_rps;
+        cfg.hand_turn_slack_rad = params_.hand_turn_slack_rad;
+        // Within this the wrist's spring cannot beat its friction (with
+        // margin): a hold keeps the commanded orientation there.
+        cfg.rot_hold_band_rad = 1.5 * params_.friction_nm / kr_min;
+        cfg.trigger_engage = params_.trigger_engage;
+        cfg.trigger_release = params_.trigger_release;
+        // The first trigger press asks for the other state. A Hand whose
+        // width is unknown counts as open: a close on a closed Hand only
+        // grasps again, while an open on an unknown one could drop a part.
+        bool hand_closed = false;
+        {
+            std::lock_guard<std::mutex> lock(hand_mutex_);
+            const bool known = std::isfinite(hand_width_) &&
+                               std::chrono::steady_clock::now() - hand_width_arrival_ < 1s;
+            hand_closed = known && hand_width_ < params_.open_width_m - 0.005;
+            hand_state_ = known ? (hand_closed ? "closed" : "open") : "unknown";
+        }
         const teleop_law::Input now = latest_input();
-        session_.emplace(cfg, seed, now.xr_session, now.space_resets);
+        session_.emplace(cfg, seed, now.xr_session, now.space_resets, hand_closed);
         last_mode_ = session_->mode();
         fault_.clear();
         active_ = true;  // last: everything the tick reads is in place
@@ -812,10 +965,13 @@ private:
         const uint8_t level = fault ? DiagnosticStatus::WARN : DiagnosticStatus::OK;
         const bool was_active = active_.exchange(false);
         session_.reset();
+        cancel_hand();
         {
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             yaw_deg_ = NAN;  // nothing from the last session lingers on the panel
             lead_mm_ = 0.0;
+            rot_lead_deg_ = 0.0;
+            rotation_ = "-";
         }
         if (!was_active && !restore_) {
             if (!starting_) {
@@ -905,6 +1061,9 @@ private:
             if (c.target_raw) {
                 publish_pose(*target_raw_pub_, *c.target_raw);
             }
+            if (c.gripper != Command::Gripper::kNone) {
+                send_hand(c.gripper == Command::Gripper::kClose);
+            }
             if (c.fault && c.event != Command::Event::kNone) {
                 RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
@@ -912,6 +1071,11 @@ private:
             lead_mm_ = c.act == Command::Act::kPublish
                            ? (c.eq.getOrigin() - measured->getOrigin()).length() * 1000.0
                            : 0.0;
+            rot_lead_deg_ =
+                c.act == Command::Act::kPublish
+                    ? teleop_law::angle_between(measured->getRotation(), c.eq.getRotation()) *
+                          180.0 / M_PI
+                    : 0.0;
         }
         report(c);
     }
@@ -934,10 +1098,166 @@ private:
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             yaw_deg_ = session_->yaw_rad() * 180.0 / M_PI;
+            rotation_ = session_->rotation_locked() ? "locked" : "on";
         }
         const std::string reason = !fault_.empty() ? fault_ : c.reason;
         set_state(mode_name(mode), reason,
                   fault_.empty() ? DiagnosticStatus::OK : DiagnosticStatus::WARN);
+    }
+
+    // ── the Franka Hand ─────────────────────────────────────────────────
+
+    // Close (a grasp at any width) or open, without waiting. A goal still in
+    // flight is cancelled first: one goal at a time, the newest press wins.
+    // Under control_mutex_, from the tick.
+    void send_hand(bool close)
+    {
+        std::lock_guard<std::mutex> lock(hand_mutex_);
+        cancel_hand_locked();
+        const uint64_t id = ++hand_id_;
+        hand_closing_ = close;
+        hand_feedback_width_ = NAN;
+        auto &client = close ? static_cast<rclcpp_action::ClientBase &>(*grasp_client_)
+                             : static_cast<rclcpp_action::ClientBase &>(*move_client_);
+        if (!client.action_server_is_ready()) {
+            hand_state_ = "failed";
+            send_feedback(TeleopFeedback::GRIPPER_FAILED,
+                          "the Franka Hand is not answering on " +
+                              (close ? params_.grasp_action : params_.move_action));
+            return;
+        }
+        hand_state_ = "moving";
+        if (close) {
+            Grasp::Goal goal;
+            goal.width = 0.0;  // teleop does not know the part: any width counts
+            goal.speed = params_.grasp_speed_mps;
+            goal.force = params_.grasp_force_n;
+            goal.epsilon.inner = params_.grasp_epsilon_inner_m;
+            goal.epsilon.outer = params_.grasp_epsilon_outer_m;
+            rclcpp_action::Client<Grasp>::SendGoalOptions opts;
+            opts.goal_response_callback = [this, id](auto handle) {
+                on_hand_goal(id, handle ? std::static_pointer_cast<void>(handle) : nullptr,
+                             [this, handle]() { grasp_client_->async_cancel_goal(handle); });
+            };
+            opts.feedback_callback = [this, id](auto, const auto feedback) {
+                on_hand_width(id, feedback->current_width);
+            };
+            opts.result_callback = [this, id](const auto &r) {
+                on_hand_result(id, r.code, r.result && r.result->success,
+                               r.result ? r.result->error : std::string());
+            };
+            grasp_client_->async_send_goal(goal, opts);
+        } else {
+            Move::Goal goal;
+            goal.width = params_.open_width_m;
+            goal.speed = params_.open_speed_mps;
+            rclcpp_action::Client<Move>::SendGoalOptions opts;
+            opts.goal_response_callback = [this, id](auto handle) {
+                on_hand_goal(id, handle ? std::static_pointer_cast<void>(handle) : nullptr,
+                             [this, handle]() { move_client_->async_cancel_goal(handle); });
+            };
+            opts.feedback_callback = [this, id](auto, const auto feedback) {
+                on_hand_width(id, feedback->current_width);
+            };
+            opts.result_callback = [this, id](const auto &r) {
+                on_hand_result(id, r.code, r.result && r.result->success,
+                               r.result ? r.result->error : std::string());
+            };
+            move_client_->async_send_goal(goal, opts);
+        }
+    }
+
+    // STOP, a buzz stop, the controller leaving ACTIVE, a yield: a goal in
+    // flight is cancelled, which stops the fingers where they are.
+    void cancel_hand()
+    {
+        std::lock_guard<std::mutex> lock(hand_mutex_);
+        cancel_hand_locked();
+    }
+
+    void cancel_hand_locked()
+    {
+        if (hand_cancel_) {
+            try {
+                hand_cancel_();
+            } catch (const rclcpp_action::exceptions::UnknownGoalHandleError &) {
+                // it ended between its result and its reply here: nothing to stop
+            }
+            hand_cancel_ = nullptr;
+            hand_state_ = "stopped";
+        } else if (hand_state_ == "moving") {
+            hand_state_ = "stopped";  // its reply, when it comes, is cancelled then
+        }
+        ++hand_id_;  // replies to anything sent before are now stale
+    }
+
+    void on_hand_goal(uint64_t id, const std::shared_ptr<void> &accepted,
+                      std::function<void()> cancel)
+    {
+        std::lock_guard<std::mutex> lock(hand_mutex_);
+        if (id != hand_id_) {
+            if (accepted) {
+                try {
+                    cancel();  // superseded or stopped while it was being sent
+                } catch (const rclcpp_action::exceptions::UnknownGoalHandleError &) {
+                    // already over
+                }
+            }
+            return;
+        }
+        if (!accepted) {
+            hand_state_ = "failed";
+            send_feedback(TeleopFeedback::GRIPPER_FAILED, "the Franka Hand refused the goal");
+            return;
+        }
+        hand_cancel_ = std::move(cancel);
+    }
+
+    void on_hand_width(uint64_t id, double width)
+    {
+        std::lock_guard<std::mutex> lock(hand_mutex_);
+        if (id == hand_id_) {
+            hand_feedback_width_ = width;
+        }
+    }
+
+    void on_hand_result(uint64_t id, rclcpp_action::ResultCode code, bool success,
+                        const std::string &error)
+    {
+        std::lock_guard<std::mutex> lock(hand_mutex_);
+        if (id != hand_id_) {
+            return;  // superseded or stopped: the newer goal or the STOP reports
+        }
+        hand_cancel_ = nullptr;
+        if (code == rclcpp_action::ResultCode::CANCELED) {
+            hand_state_ = "stopped";
+            return;
+        }
+        if (code != rclcpp_action::ResultCode::SUCCEEDED || !success) {
+            hand_state_ = "failed";
+            send_feedback(TeleopFeedback::GRIPPER_FAILED,
+                          error.empty() ? std::string("the Franka Hand did not finish") : error);
+            return;
+        }
+        if (!hand_closing_) {
+            hand_state_ = "open";
+            send_feedback(TeleopFeedback::GRIPPER_OPENED, "");
+            return;
+        }
+        // Closed on something, or on nothing: the last width it reported.
+        const double width =
+            std::isfinite(hand_feedback_width_) ? hand_feedback_width_ : hand_width_;
+        if (std::isfinite(width) && width < params_.grasp_empty_m) {
+            hand_state_ = "empty";
+            char why[64];
+            std::snprintf(why, sizeof(why), "closed on nothing (%.1f mm)", width * 1000.0);
+            send_feedback(TeleopFeedback::GRIPPER_EMPTY, why);
+            return;
+        }
+        hand_state_ = "closed";
+        char why[64];
+        std::snprintf(why, sizeof(why), "holding at %.1f mm", width * 1000.0);
+        send_feedback(TeleopFeedback::GRIPPER_CLOSED, why);
     }
 
     // Ends teleop from inside tick(), holding where the arm is. The gain
@@ -966,10 +1286,13 @@ private:
         active_ = false;
         session_.reset();
         restore_.reset();
+        cancel_hand();
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
             yaw_deg_ = NAN;
             lead_mm_ = 0.0;
+            rot_lead_deg_ = 0.0;
+            rotation_ = "-";
         }
         send_feedback(TeleopFeedback::STOPPED, why);
         set_state("idle", why, DiagnosticStatus::ERROR);
@@ -1054,6 +1377,14 @@ private:
     {
         const double input_age = latest_input().age_s;  // the age the gate judges
         const double buzz = buzz_level();
+        std::string hand;
+        double width = NAN;
+        {
+            std::lock_guard<std::mutex> lock(hand_mutex_);
+            hand = hand_state_;
+            width = hand_width_;
+        }
+
         std::lock_guard<std::mutex> lock(status_mutex_);
         DiagnosticStatus msg;
         msg.level = level_;
@@ -1075,6 +1406,10 @@ private:
         add("input_age_s", num(input_age, 3));
         add("yaw_deg", num(yaw_deg_, 1));
         add("lead_mm", num(lead_mm_, 1));
+        add("rot_lead_deg", num(rot_lead_deg_, 1));
+        add("rotation", rotation_);
+        add("gripper", hand);
+        add("width_mm", std::isfinite(width) ? num(width * 1000.0, 1) : "-");
         add("buzz_nm", num(buzz, 2));
         add("scale", num(params_.scale, 2));
         add("slew_mps", num(params_.slew_mps, 3));
@@ -1092,6 +1427,7 @@ private:
     rclcpp::CallbackGroup::SharedPtr stop_group_;
     rclcpp::CallbackGroup::SharedPtr param_group_;
     rclcpp::CallbackGroup::SharedPtr tick_group_;
+    rclcpp::CallbackGroup::SharedPtr hand_group_;
 
     rclcpp::Subscription<XrInput>::SharedPtr input_sub_;
     rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_sub_;
@@ -1109,6 +1445,20 @@ private:
     rclcpp::Service<Trigger>::SharedPtr stop_srv_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr status_timer_;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr width_sub_;
+    rclcpp_action::Client<Grasp>::SharedPtr grasp_client_;
+    rclcpp_action::Client<Move>::SharedPtr move_client_;
+
+    // The Franka Hand. hand_id_ names the newest goal; replies to older ones
+    // are ignored. hand_cancel_ cancels the goal in flight once it is known.
+    std::mutex hand_mutex_;
+    uint64_t hand_id_{0};
+    bool hand_closing_{false};
+    std::function<void()> hand_cancel_;
+    double hand_feedback_width_{NAN};
+    double hand_width_{NAN};  // from its joint states
+    std::chrono::steady_clock::time_point hand_width_arrival_;
+    std::string hand_state_{"unknown"};
 
     std::mutex input_mutex_;
     std::optional<XrInput> latest_input_;
@@ -1143,6 +1493,8 @@ private:
     uint8_t level_{DiagnosticStatus::OK};
     double yaw_deg_{NAN};
     double lead_mm_{0.0};
+    double rot_lead_deg_{0.0};
+    std::string rotation_{"-"};  // on or locked, from the tick; - outside a session
 };
 
 int main(int argc, char **argv)
