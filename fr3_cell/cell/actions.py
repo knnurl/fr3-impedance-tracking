@@ -34,7 +34,10 @@ import ctypes
 import datetime
 import json
 import math
+import os
 import pathlib
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -111,7 +114,8 @@ class Recorder:
               core.TELEOP_INPUT_TOPIC, core.TELEOP_LINK_TOPIC, core.TELEOP_STATUS_TOPIC,
               core.TELEOP_FEEDBACK_TOPIC, core.TELEOP_TARGET_RAW_TOPIC]
 
-    def __init__(self):
+    def __init__(self, topics=None):
+        self.topics = list(topics) if topics else list(self.TOPICS)
         self.proc, self.t0, self.path = None, None, None
         # PR_SET_PDEATHSIG fires when the THREAD that forked the child exits,
         # not the process. REC runs on a short-lived action thread, so forking
@@ -125,16 +129,19 @@ class Recorder:
     def elapsed(self):
         return time.monotonic() - self.t0 if self.running() else None
 
-    def start(self):
+    def start(self, path=None):
+        """Into path, or auto-named in the day's log folder."""
         if self.running():
             return False, 'already recording'
-        folder = core.trace_dir()
-        folder.mkdir(parents=True, exist_ok=True)
-        self.path = folder / ('bag_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+        if path is None:
+            folder = core.trace_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / ('bag_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+        self.path = pathlib.Path(path)
         libc = ctypes.CDLL('libc.so.6', use_errno=True)
         # SIGINT on parent death: the bag is finalised even if the GUI dies.
         self.proc = self._spawner.submit(
-            subprocess.Popen, ['ros2', 'bag', 'record', '-o', str(self.path)] + self.TOPICS,
+            subprocess.Popen, ['ros2', 'bag', 'record', '-o', str(self.path)] + self.topics,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=lambda: libc.prctl(1, signal.SIGINT)).result()
         self.t0 = time.monotonic()
@@ -151,6 +158,102 @@ class Recorder:
             self.proc.kill()
         self.proc = None
         return True, f'bag closed: {self.path}'
+
+
+class Episode:
+    """EPISODE's recording: act_data_collector.py's folders, so its converter
+    (~/act_recordings/data_preprocess.py) reads them unchanged.
+
+        <core.episode_dir()>/episode_NNNN_YYYYmmdd_HHMMSS/joints/   ros2 bag
+        <core.episode_dir()>/episode_NNNN_YYYYmmdd_HHMMSS/images/   zed_stream's
+
+    NNNN carries on from the highest in the folder, across launches (the
+    collector restarted at 0 each launch). The frames come from zed_stream,
+    the ZED's only owner, through the collector's control file."""
+
+    NAME = re.compile(r'episode_(\d{4,})_')
+
+    def __init__(self):
+        self.bag = Recorder(core.EPISODE_TOPICS)
+        self.dir = None
+        self.index = None
+        self._upcoming = None
+        self.ctrl = core.episode_dir() / core.EPISODE_CTRL_NAME
+        if self._ctrl_says_recording():            # left by a panel that died
+            self._write_ctrl(False, '')
+
+    def running(self):
+        return self.bag.running()
+
+    def elapsed(self):
+        return self.bag.elapsed()
+
+    def next_index(self):
+        found = [int(m.group(1)) for m in
+                 (self.NAME.match(p.name) for p in core.episode_dir().glob('episode_*'))
+                 if m]
+        return max(found) + 1 if found else 0
+
+    def upcoming(self):
+        """The next episode's number; the folder is scanned once per episode."""
+        if self._upcoming is None:
+            self._upcoming = self.next_index()
+        return self._upcoming
+
+    def frames(self):
+        """Frames zed_stream has written into this episode so far."""
+        try:
+            with (self.dir / 'images' / 'timestamps.csv').open() as f:
+                return max(0, sum(1 for _ in f) - 1)
+        except (OSError, TypeError):
+            return 0
+
+    def start(self):
+        if self.running():
+            return False, f'episode {self.index} is already recording'
+        self.index, self._upcoming = self.next_index(), None
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.dir = core.episode_dir() / f'episode_{self.index:04d}_{stamp}'
+        (self.dir / 'images').mkdir(parents=True)
+        ok, msg = self.bag.start(self.dir / 'joints')
+        if not ok:
+            return False, msg
+        self._write_ctrl(True, str(self.dir / 'images'))
+        return True, f'episode {self.index} recording -> {self.dir}'
+
+    def stop(self):
+        """Frames first, then the bag: the bag covers every frame."""
+        if not self.running():
+            return False, 'no episode recording'
+        self._write_ctrl(False, '')
+        seconds = self.elapsed() or 0.0
+        time.sleep(0.2)                           # zed_stream polls at 10 Hz
+        ok, msg = self.bag.stop()
+        n, self._upcoming = self.frames(), None
+        return ok, (f'episode {self.index}: {seconds:.1f} s, {n} frames'
+                    f' ({n / max(seconds, 1e-3):.0f} fps)' if ok else msg)
+
+    def discard(self):
+        """Stop and delete the folder this episode made: a half episode must
+        not reach the converter, which fills missing images with black."""
+        self._write_ctrl(False, '')
+        self.bag.stop()
+        if self.dir is not None and self.NAME.match(self.dir.name):
+            shutil.rmtree(self.dir, ignore_errors=True)
+        self._upcoming = None
+
+    def _ctrl_says_recording(self):
+        try:
+            return bool(json.loads(self.ctrl.read_text()).get('recording'))
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _write_ctrl(self, recording, images_dir):
+        """Whole or not at all: zed_stream reads a torn file as 'stop'."""
+        self.ctrl.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.ctrl.with_name(self.ctrl.name + '.tmp')
+        tmp.write_text(json.dumps({'recording': recording, 'images_dir': images_dir}))
+        os.replace(tmp, self.ctrl)
 
 
 class Cell:
@@ -213,6 +316,9 @@ class Cell:
         self.tracepath = None
         self._trace_lock = threading.Lock()
         self.recorder = Recorder()
+        self.episode = Episode()
+        self.episode_note = ''
+        self._episode_click = threading.Lock()
         node.on_mode_change = self._on_mode_change
         node.on_sample = self._sample
         self._read_calib_meta()
@@ -389,6 +495,10 @@ class Cell:
                 abs(self.pending_gains[k] - applied[k]) > 1e-9 for k in logic.GAIN_KEYS)
         s.poses = {k: v is not None for k, v in load_poses_cached().items()}
         s.recording = self.recorder.elapsed()
+        s.episode = self.episode.elapsed()
+        s.episode_index = (self.episode.index if self.episode.running()
+                           else self.episode.upcoming())
+        s.episode_note = self.episode_note
         s.over_lead_policy = p.over_lead
         s.track_fast = p.track_fast
         s.track_blind = p.track_blind
@@ -1696,6 +1806,61 @@ class Cell:
             self.say('camera frames: ' + (f'recording -> {core.trace_dir() / "vision"}' if v_ok
                                           else f'NOT recorded ({v_msg}) - launch with '
                                                'vision_source:=standalone to record them'))
+        return ok, msg
+
+    def episode_click(self):
+        """EPISODE, act_data_collector.py's one button, two clicks. First:
+        record (joints, the Hand, the equilibrium; zed_stream's frames).
+        Second: close the Hand on the part, stop the recording, open the
+        Hand. The arm stays where teleop left it: the operator drives it
+        back, without ending TELEOP and calibrating again."""
+        if not self._episode_click.acquire(blocking=False):
+            return False, 'EPISODE is still busy with the last click'
+        try:
+            return self._episode_stop() if self.episode.running() else self._episode_start()
+        finally:
+            self._episode_click.release()
+
+    def _episode_start(self):
+        e = self.episode
+        ok, msg = e.start()
+        self.say(msg)
+        if not ok:
+            return False, msg
+        deadline = time.monotonic() + core.EPISODE_FIRST_FRAME_S
+        while e.frames() == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if e.frames() == 0:
+            e.discard()
+            msg = (f'episode {e.index} DISCARDED: no camera frames in '
+                   f'{core.EPISODE_FIRST_FRAME_S:.0f} s - zed_stream must run with '
+                   f'--record-ctrl {e.ctrl}; the cell launch does that with view:=true '
+                   'zed:=true, and nothing else may hold the ZED')
+            self.episode_note = msg
+            self.say(msg)
+            return False, msg
+        self.episode_note = f'episode {e.index} recording - EPISODE again grasps and stops'
+        self.trace({'rec': 'episode_start', 'index': e.index, 'dir': str(e.dir)})
+        return True, f'episode {e.index} recording'
+
+    def _episode_stop(self):
+        e = self.episode
+        notes = []
+        if self.n.grip_status() and self.n.grip_status().get('state') == 'busy':
+            notes.append('Hand NOT touched: grip_node is running a sequence')
+            closed = None
+        else:
+            closed = self.n.hand_move(core.EPISODE_CLOSE_WIDTH_M, core.EPISODE_HAND_SPEED_MPS)
+            notes.append(f'close: {closed[1]}')
+            time.sleep(core.EPISODE_CLOSED_S)
+        ok, msg = e.stop()
+        if closed is not None:
+            opened = self.n.hand_move(core.EPISODE_OPEN_WIDTH_M, core.EPISODE_HAND_SPEED_MPS)
+            notes.append(f'open: {opened[1]}')
+        self.episode_note = f'{msg}  ·  ' + ', '.join(notes)
+        self.say(self.episode_note)
+        self.trace({'rec': 'episode_stop', 'index': e.index, 'ok': ok, 'msg': msg,
+                    'hand': notes})
         return ok, msg
 
     # ------------------------------------------------------------ 50 Hz sample

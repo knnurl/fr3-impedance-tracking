@@ -16,7 +16,9 @@
 streamer's loop with a fake camera, and cam_pub serving its colour frames."""
 
 import json
+import pathlib
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
@@ -288,6 +290,70 @@ def test_zed_stream_counts_frames_nobody_watches_without_converting_them():
     t.join(timeout=3.0)
     assert hub.stats()['capture_hz'] > 10 and not converted
     hub.close()
+
+
+class StampedZed(FakeZed):
+    def stamp_ns(self):
+        return time.time_ns()
+
+
+def _record(ctrl_steps, frames_ctrl):
+    """Run the loop with EpisodeFrames; ctrl_steps: (control file text or
+    None to delete it, seconds to keep it)."""
+    FakeZed.opened, FakeZed.fail_opens = 0, 0
+    frames = zed_stream.EpisodeFrames(frames_ctrl, log=lambda m: None)
+    hub, stop = FrameHub(), threading.Event()
+    t = threading.Thread(target=zed_stream.run, args=(StampedZed, hub, stop),
+                         kwargs={'log': lambda m: None, 'frames': frames}, daemon=True)
+    t.start()
+    for text, seconds in ctrl_steps:
+        if text is None:
+            frames_ctrl.unlink(missing_ok=True)
+        else:
+            frames_ctrl.write_text(text)
+        time.sleep(seconds)
+    stop.set()
+    t.join(timeout=3.0)
+    frames.close()
+    hub.close()
+
+
+def _rows(images):
+    return (images / 'timestamps.csv').read_text().splitlines()
+
+
+def test_zed_stream_records_episode_frames_in_the_act_layout():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        ctrl, ep = root / 'ctrl.json', root / 'episode_0000_x' / 'images'
+        _record([(None, 0.3),
+                 (json.dumps({'recording': True, 'images_dir': str(ep)}), 0.5),
+                 (json.dumps({'recording': False, 'images_dir': ''}), 0.4)], ctrl)
+        rows, jpgs = _rows(ep), sorted(ep.glob('*.jpg'))
+        assert rows[0] == 'frame,timestamp_sec,timestamp_nsec'
+        assert len(rows) - 1 == len(jpgs) > 10
+        assert [r.split(',')[0] for r in rows[1:]] == [str(i) for i in range(len(jpgs))]
+        assert [j.name for j in jpgs[:2]] == ['000000.jpg', '000001.jpg']
+        stamps = [int(a) * 10**9 + int(b) for _, a, b in (r.split(',') for r in rows[1:])]
+        assert stamps == sorted(stamps) and all(0 <= int(r.split(',')[2]) < 10**9
+                                                for r in rows[1:])
+        assert abs(int(cv2.imread(str(jpgs[0]))[60, 80, 1]) - 77) <= 3
+        assert sorted(root.rglob('*.jpg')) == jpgs       # nothing outside the episode
+
+
+def test_episode_frames_stop_at_the_stop_and_switch_folders():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        ctrl, a, b = root / 'ctrl.json', root / 'a' / 'images', root / 'b' / 'images'
+        _record([(json.dumps({'recording': True, 'images_dir': str(a)}), 0.4),
+                 (json.dumps({'recording': True, 'images_dir': str(b)}), 0.4),
+                 ('{"recording": tr', 0.3),               # torn: not recording
+                 (json.dumps({'recording': False, 'images_dir': str(a)}), 0.3)], ctrl)
+        for d in (a, b):
+            rows = _rows(d)
+            assert len(rows) - 1 == len(list(d.glob('*.jpg'))) > 5, d
+            assert rows[1].startswith('0,'), d
+        assert len(_rows(b)) < 1.5 * len(_rows(a))       # b stopped after its 0.4 s too
 
 
 # --- cam_pub ----------------------------------------------------------------------

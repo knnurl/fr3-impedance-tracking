@@ -59,6 +59,10 @@ PART_FILE = os.path.join(PKG, 'parts', 'cube55.yaml')
 # names the same ones.
 WRIST_STREAM_PORT = 8091
 ZED_STREAM_PORT = 8092
+# The panel's EPISODE control file (cell/core.py episode_dir, EPISODE_CTRL_NAME).
+EPISODE_CTRL = os.path.join(os.environ.get('FR3_EPISODE_DIR') or
+                            os.path.expanduser('~/act_recordings_teleop'),
+                            '.image_recorder_ctrl.json')
 
 
 def _share_path(pkg, *rel):
@@ -361,7 +365,8 @@ def _zed(condition):
     # No ROS node: it only serves MJPEG on loopback (roscam/zed_stream.py).
     return ExecuteProcess(
         condition=condition, name='zed_stream', output='screen',
-        cmd=['ros2', 'run', 'roscam', 'zed_stream', '--port', str(ZED_STREAM_PORT)])
+        cmd=['ros2', 'run', 'roscam', 'zed_stream', '--port', str(ZED_STREAM_PORT),
+             '--record-ctrl', EPISODE_CTRL])
 
 
 def _grip(params_file):

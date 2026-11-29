@@ -74,7 +74,7 @@ TORQUE_CONTROLS = ('preflight', 'float', 'hold', 'setpoint_minus',
                    'setpoint_plus', 'hold_here', 'track', 'release',
                    'apply_gains', 'preset', 'speed', 'track_speed', 'track_fast',
                    'grip', 'place', 'place_b', 'teleop')
-ALWAYS = ('stop_now', 'pause', 'stop_after', 'record')
+ALWAYS = ('stop_now', 'pause', 'stop_after', 'record', 'episode')
 
 
 @dataclass(frozen=True)
@@ -207,6 +207,9 @@ class Snap:
     gains_valid: bool = True
     poses: dict = field(default_factory=dict)   # name -> taught
     recording: float = None             # s since the rosbag started, or None
+    episode: float = None               # s since EPISODE started recording, or None
+    episode_index: int = None           # the episode recording, else the next one
+    episode_note: str = ''              # the last click's outcome
     over_lead_policy: str = 'hold'
     track_fast: bool = False
     track_blind: bool = False           # drawer: TRACK may start without the marker

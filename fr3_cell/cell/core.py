@@ -188,6 +188,22 @@ TELEOP_TARGET_RAW_TOPIC = f'/{TELEOP_NODE}/target_raw'   # the hand's ask, befor
 TELEOP_INPUT_TOPIC = '/teleop_bridge/xr_input'
 TELEOP_LINK_TOPIC = '/teleop_bridge/link'
 TELEOP_CALL_TIMEOUT_S = TRACK_CALL_TIMEOUT_S
+# EPISODE: the ACT collector's single button (fr3_act/act_data_collector.py)
+# for teleop demonstrations, in its layout so its converter reads them:
+# episode_NNNN_<time>/joints (this bag) and /images (zed_stream's frames, on
+# EPISODE_CTRL, the collector's control file). The equilibrium and the hand's
+# raw target ride along for an action label other than the next joint state.
+EPISODE_TOPICS = ['/joint_states', '/franka_gripper/joint_states', EQUILIBRIUM_TOPIC,
+                  TELEOP_TARGET_RAW_TOPIC]
+EPISODE_CTRL_NAME = '.image_recorder_ctrl.json'
+EPISODE_FIRST_FRAME_S = 2.0      # no frame by then: zed_stream is not recording it
+# The collector's Hand: a 0.4 m/s move to 52 mm closes on the cube (it stops
+# at the cube), then 80 mm opens; 0.2 s closed before the recording stops.
+HAND_MOVE_ACTION = '/franka_gripper/move'
+EPISODE_CLOSE_WIDTH_M = 0.052
+EPISODE_OPEN_WIDTH_M = 0.08
+EPISODE_HAND_SPEED_MPS = 0.4
+EPISODE_CLOSED_S = 0.2
 # grip_node (cell/grip_node.py): GRIP and PLACE block until the sequence ends
 # (open, approach, descend at 15 mm/s, grasp, lift: well under a minute);
 # STOP answers at once. Status latched like the tracking node's.
@@ -286,6 +302,13 @@ def trace_dir():
     root = os.environ.get('FR3_LOG_DIR')
     return (pathlib.Path(root) / datetime.date.today().isoformat() if root
             else LOG_DIR)
+
+
+def episode_dir():
+    """Where EPISODE folders go: ~/act_recordings_teleop, or FR3_EPISODE_DIR.
+    zed_stream's --record-ctrl must name the control file in it."""
+    root = os.environ.get('FR3_EPISODE_DIR')
+    return pathlib.Path(root) if root else pathlib.Path.home() / 'act_recordings_teleop'
 
 
 def q2R(x, y, z, w):

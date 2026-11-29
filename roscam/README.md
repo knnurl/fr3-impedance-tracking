@@ -17,7 +17,7 @@ limitations: [docs/perception.md](../docs/perception.md).
 | `ros2 run roscam handeye_calib --ros-args -p base_frame:=fr3_link0 -p tcp_frame:=fr3_hand_tcp` | Collect hand-eye samples; `--solve <samples.yaml>` solves offline. See [docs/setup_and_calibration.md](../docs/setup_and_calibration.md). |
 | `ros2 run roscam connector_pose` | ICP refinement of a connector STL against depth, seeded by the marker. Not used by the cell launch. |
 | `python3 -m roscam.rs_capture --seconds 5 [--depth]` | Camera self-test without ROS: frame rate and jitter. |
-| `ros2 run roscam zed_stream [--port 8092 --resolution VGA --max-hz 15]` | The stationary ZED 2i's left image as MJPEG on loopback, for the cell viewer. No ROS node, no depth computation; retries until the camera is plugged in. Only one process can open the ZED (stop the ACT image recorder first). Needs the ZED SDK (`pyzed`). |
+| `ros2 run roscam zed_stream [--port 8092 --resolution VGA --max-hz 15 --record-ctrl FILE]` | The stationary ZED 2i's left image as MJPEG on loopback, for the cell viewer. No ROS node, no depth computation; retries until the camera is plugged in. Only one process can open the ZED (stop the ACT image recorder first). Needs the ZED SDK (`pyzed`). With `--record-ctrl`, it also records the panel's EPISODEs while that control file says so: every frame, as `NNNNNN.jpg` plus `timestamps.csv`, the ACT collector's layout. The cell launch passes the panel's file. |
 
 On the cell, `fr3_cell.launch.py` starts the vision node with the right
 parameters (`vision_source:=realsense|standalone|topic`).

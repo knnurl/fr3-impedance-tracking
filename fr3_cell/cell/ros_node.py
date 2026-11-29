@@ -37,7 +37,7 @@ import rclpy
 import yaml
 from controller_manager_msgs.srv import ListControllers, SwitchController
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from franka_msgs.action import ErrorRecovery
+from franka_msgs.action import ErrorRecovery, Move as HandMove
 from franka_msgs.msg import FrankaRobotState
 from franka_msgs.srv import SetForceTorqueCollisionBehavior, SetLoad
 from geometry_msgs.msg import Pose, PoseStamped
@@ -845,6 +845,7 @@ class CellNode(CellNodeBase):
         self.get_params_cli = self.create_client(
             GetParameters, f'/{IMPEDANCE_CONTROLLER}/get_parameters')
         self.recover_ac = ActionClient(self, ErrorRecovery, RECOVERY_ACTION)
+        self.hand_move_ac = ActionClient(self, HandMove, core.HAND_MOVE_ACTION)
         self.hb_pub = self.create_publisher(Header, HEARTBEAT_TOPIC, 10)
 
         self._stop = threading.Event()
@@ -1050,6 +1051,27 @@ class CellNode(CellNodeBase):
             return False, 'error recovery timed out'
         ok = rfut.result().status == 4          # GoalStatus.STATUS_SUCCEEDED
         return ok, 'recovered' if ok else f'recovery failed (status {rfut.result().status})'
+
+    def hand_move(self, width_m, speed_mps, timeout_s=10.0):
+        """franka_gripper's move to a width. Blocks: worker only. Blocked by
+        a part, the move ends unsuccessful with the fingers on it."""
+        name = core.HAND_MOVE_ACTION
+        if not self.hand_move_ac.wait_for_server(timeout_sec=2.0):
+            return False, f'{name} not available - is franka_gripper running?'
+        gfut = self.hand_move_ac.send_goal_async(
+            HandMove.Goal(width=float(width_m), speed=float(speed_mps)))
+        if not self._wait(gfut, 5.0) or gfut.result() is None:
+            return False, f'{name}: goal not answered'
+        gh = gfut.result()
+        if not gh.accepted:
+            return False, f'{name}: goal rejected'
+        rfut = gh.get_result_async()
+        if not self._wait(rfut, timeout_s) or rfut.result() is None:
+            return False, f'{name}: no result in {timeout_s:.0f} s'
+        r = rfut.result()
+        if r.status == 4 and r.result.success:         # GoalStatus.STATUS_SUCCEEDED
+            return True, f'at {width_m * 1000:.0f} mm'
+        return False, r.result.error or f'status {r.status}'
 
     def other_panels(self):
         """How many OTHER 'cell_panel' nodes are on the graph (a second panel)."""
