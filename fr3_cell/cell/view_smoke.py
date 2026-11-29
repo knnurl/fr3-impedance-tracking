@@ -145,6 +145,7 @@ class FakeCell(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub = self.create_publisher(FrankaRobotState, core.ROBOT_STATE_TOPIC, 10)
         self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
+        self.gripper_pub = self.create_publisher(JointState, '/franka_gripper/joint_states', 1)
         self.eq_pub = self.create_publisher(PoseStamped, core.EQUILIBRIUM_TOPIC, 10)
         self.teleop_pub = self.create_publisher(DiagnosticStatus, core.TELEOP_STATUS_TOPIC,
                                                 latched)
@@ -164,8 +165,11 @@ class FakeCell(Node):
             f.x, f.y, f.z = 0.0, 3.0, 4.0
             s.measured_joint_state.position = list(self.q)
             self.state_pub.publish(s)
-        js = JointState(name=['fr3_finger_joint1', 'fr3_finger_joint2'], position=[0.02, 0.02])
-        self.joint_pub.publish(js)
+        # As on the real cell: /joint_states shows the fingers at 0, and the
+        # Hand's own node publishes their width (half each) on its topic.
+        fingers = ['fr3_finger_joint1', 'fr3_finger_joint2']
+        self.joint_pub.publish(JointState(name=fingers, position=[0.0, 0.0]))
+        self.gripper_pub.publish(JointState(name=fingers, position=[0.02, 0.02]))
         eq = PoseStamped()
         eq.pose.position.x, eq.pose.position.y, eq.pose.position.z = 0.45, 0.03, 0.35
         eq.pose.orientation.x = 1.0

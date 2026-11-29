@@ -56,6 +56,9 @@ from state_relay import start_throttle, stop_throttle           # noqa: E402
 import view_logic                                               # noqa: E402
 
 WEB = HERE / 'view_web'
+# The Hand's width: its own node publishes the fingers (half the width each)
+# at 15 Hz. /joint_states shows them at 0 on the real cell.
+GRIPPER_STATES_TOPIC = '/franka_gripper/joint_states'
 FINGERS = ('fr3_finger_joint1', 'fr3_finger_joint2')
 STATS_PERIOD_S = 1.0
 PUSH_PERIOD_S = 0.1
@@ -100,13 +103,10 @@ class CellView(Node):
         self.relays = [
             start_throttle(core.ROBOT_STATE_TOPIC, '/cell_view/robot_state', hz=20,
                            node_name='cell_view_relay'),
-            start_throttle('/joint_states', '/cell_view/joint_states', hz=10,
-                           node_name='cell_view_joints'),
         ]
         self.create_subscription(FrankaRobotState, '/cell_view/robot_state', self._state,
                                  best_effort)
-        self.create_subscription(JointState, '/cell_view/joint_states', self._joints,
-                                 best_effort)
+        self.create_subscription(JointState, GRIPPER_STATES_TOPIC, self._joints, best_effort)
         self.create_subscription(PoseStamped, core.EQUILIBRIUM_TOPIC, self._eq, best_effort)
         for name, topic in (('teleop', core.TELEOP_STATUS_TOPIC),
                             ('track', core.TRACK_STATUS_TOPIC),
