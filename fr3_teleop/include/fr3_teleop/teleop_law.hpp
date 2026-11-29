@@ -304,6 +304,12 @@ struct Command
         kClampOn,
         kClampOff
     };
+    // Built field by field ({act, eq, reason, fault, event}); target_raw is
+    // set after, where there is one.
+    Command() = default;
+    Command(Act a, const tf2::Transform &e, std::string why, bool f, Event ev)
+        : act(a), eq(e), reason(std::move(why)), fault(f), event(ev)
+    {}
     Act act{Act::kNone};
     tf2::Transform eq;
     std::string reason;
