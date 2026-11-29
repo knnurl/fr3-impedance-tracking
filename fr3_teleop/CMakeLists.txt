@@ -72,6 +72,10 @@ install(PROGRAMS scripts/xr_bridge.py
   RENAME xr_bridge)
 install(PROGRAMS scripts/quest_usb.sh
   DESTINATION lib/${PROJECT_NAME})
+# The numbers in a teleop bag (`ros2 run fr3_teleop teleop_metrics BAG`).
+install(PROGRAMS scripts/teleop_metrics.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME teleop_metrics)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/web)
   install(DIRECTORY web DESTINATION share/${PROJECT_NAME})
 endif()
@@ -91,6 +95,9 @@ if(BUILD_TESTING)
 
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(bridge_protocol test/test_bridge_protocol.py)
+  # teleop_metrics against data whose answer is known, and a whole bag
+  # written with rosbag2 and read back through its command line.
+  ament_add_pytest_test(teleop_metrics test/test_teleop_metrics.py)
 
   # The real xr_bridge, fed by a scripted page, into the real teleop_node, on
   # DDS domain 89.

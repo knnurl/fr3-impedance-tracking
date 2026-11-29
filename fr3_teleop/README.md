@@ -27,6 +27,29 @@ WebXR accepts as a secure context. `quest_usb.sh --off` undoes the port maps
 and the proximity override. `teleop_node` is started by the cell (its
 `~/start_teleop` is the panel's TELEOP button).
 
+The first time with a headset and the arm: [docs/teleop_bringup.md](../docs/teleop_bringup.md),
+the stages and what each must show.
+
+## The numbers: `teleop_metrics`
+
+```bash
+ros2 run fr3_teleop teleop_metrics BAG [--state state_*.csv] [--still T0 T1]
+```
+
+Reads a bag REC wrote and writes `BAG_metrics/report.md` with two plots:
+
+- **The link:** rate, gaps (and whether the headset or the link made the
+  worst one), lost frames, round trip.
+- **Tracking noise:** on still stretches, split into noise (what a smoothing
+  filter would remove) and drift.
+- **The arm:** its delay behind the target, how far the target led it, what
+  the limits cut (from `~/target_raw`).
+- **Stopping:** every fault, with the arm's travel after it, and for a
+  stale-input fault since the last headset frame.
+- **The FCI:** its control_command_success_rate. With `--state` (the 1 kHz
+  CSV from `fr3_tracking`'s `state_recorder`), also the arm at 1 kHz and the
+  robot-time gaps between state rows.
+
 ## The page (`web/`)
 
 Plain HTML, CSS and JavaScript, served by `xr_bridge`; no build step and
@@ -109,6 +132,10 @@ the handler also takes the extra argument that versions before 10.1 pass.
   once, publishing nothing and leaving the gains to that node.
 - **`~/feedback`** carries each event for the operator's hand, and
   **`~/status`** carries the state for the panel.
+- **`~/target_raw`** is where the hand asked the arm to go each tick, before
+  the box and the lead cap cut it, published beside the equilibrium while
+  engaged. It is for the record only: REC bags it, and `teleop_metrics`
+  compares it with the equilibrium and the arm.
 
 Every `teleop_*` key, and the shared floor and joint limits, come from
 `fr3_cell/config/fr3_params.yaml`; a missing or out-of-range value stops the
@@ -126,6 +153,9 @@ node with its name.
   target (Coulomb friction, 6.5 N); faults are injected mid-move and judged
   by the arm. It has no spring lag, so its coast numbers are the node's
   decisions, not the real arm's stopping distance.
+- `test/test_teleop_metrics.py`: each number against data whose answer is
+  known, and a whole bag written with rosbag2 and read back through the
+  command line.
 - `test/test_page_logic.js`: the page's pure logic, in node.
 - `test/test_page_contract.py`: frames the page builds pass the bridge's
   parser, and the bridge's messages pass the page's.

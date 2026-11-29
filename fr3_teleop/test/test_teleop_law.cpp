@@ -1122,3 +1122,74 @@ TEST(Session, APressBeforeTheFirstTickStartsTheFirstDrag)
     EXPECT_EQ(s.mode(), Session::Mode::kCalibrateY);
     EXPECT_EQ(e.seen, std::vector<Event>{Event::kDragAccepted});
 }
+
+// --- The raw target (~/target_raw) -------------------------------------------
+
+TEST(RawTarget, EqualsTheEquilibriumInsideEveryLimit)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    const Command c = walk(s, f, kHand + xr_from_base(0, {0.04, 0.02, 0}));
+    ASSERT_EQ(c.act, Command::Act::kPublish);
+    ASSERT_TRUE(c.target_raw.has_value());
+    expect_near(c.target_raw->getOrigin(), c.eq.getOrigin());
+    EXPECT_NEAR(c.target_raw->getRotation().angleShortestPath(c.eq.getRotation()), 0.0, 1e-12);
+}
+
+TEST(RawTarget, ShowsWhatTheLeadCapAndTheWallCut)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    // 1 m of hand at scale 0.5 asks for 0.5 m; the lead cap publishes 60 mm.
+    const Command lead = walk(s, f, kHand + xr_from_base(0, {1.0, 0, 0}));
+    ASSERT_EQ(lead.act, Command::Act::kPublish);
+    ASSERT_TRUE(lead.target_raw.has_value());
+    expect_near(lead.target_raw->getOrigin(), kArm.getOrigin() + tf2::Vector3(0.5, 0, 0));
+    EXPECT_NEAR((lead.eq.getOrigin() - kArm.getOrigin()).length(), 0.060, 1e-9);
+
+    // At a wall the cut folds into the anchor, so the raw target shows each
+    // tick's push past it: the last 20 mm of hand, 10 mm of arm.
+    Config cfg;
+    cfg.box_x_max = kArm.getOrigin().x() + 0.05;
+    Feed g;
+    Session w = start(g, cfg);
+    engaged(w, g);
+    const Command wall = walk(w, g, g.hand + xr_from_base(0, {0.6, 0, 0}));
+    ASSERT_EQ(wall.act, Command::Act::kPublish);
+    ASSERT_TRUE(wall.target_raw.has_value());
+    EXPECT_NEAR(wall.eq.getOrigin().x(), cfg.box_x_max, 1e-9);
+    EXPECT_NEAR(wall.target_raw->getOrigin().x(), cfg.box_x_max + 0.010, 1e-9);
+}
+
+TEST(RawTarget, OnlyWhenTheHandAskedForSomewhere)
+{
+    Feed f;
+    Session s = start(f);
+    EXPECT_FALSE(tick(s, f).target_raw.has_value());  // calibrating
+    calibrate(s, f, 0.0);
+    EXPECT_FALSE(tick(s, f).target_raw.has_value());  // ready, released
+    f.grip(true);
+    EXPECT_TRUE(tick(s, f).target_raw.has_value());                   // engaged
+    EXPECT_FALSE(s.tick(f.stall(1.0), kArm).target_raw.has_value());  // stale: a fault hold
+    f.grip(false);
+    tick(s, f);
+    f.grip(true);
+    ASSERT_TRUE(tick(s, f).target_raw.has_value());
+    f.grip(false);
+    const Command released = tick(s, f);
+    EXPECT_EQ(released.act, Command::Act::kHold);
+    EXPECT_FALSE(released.target_raw.has_value());
+    // A vetoed target was still asked for: the record shows where.
+    f.grip(true);
+    tick(s, f);
+    const teleop_law::Veto no = [](const tf2::Transform &) {
+        return std::string("J4 at its stop");
+    };
+    f.hand += xr_from_base(0, {0.02, 0, 0});
+    const Command vetoed = tick(s, f, kArm, no);
+    EXPECT_EQ(vetoed.act, Command::Act::kHold);
+    ASSERT_TRUE(vetoed.target_raw.has_value());
+    EXPECT_GT(vetoed.target_raw->getOrigin().x(), kArm.getOrigin().x() + 0.005);
+}

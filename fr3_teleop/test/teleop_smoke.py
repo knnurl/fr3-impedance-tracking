@@ -147,6 +147,7 @@ class Cell(Node):
         self.eq = None
         self.eq_count = 0
         self.eq_log = []                         # (t, target, quat, frame_id, arm at arrival)
+        self.raw_log = []                        # (t, the hand target before the limits, frame)
         self.max_lead = 0.0                      # largest |eq - arm| seen on arrival
         self.state_on = True
         self.nan_pose = False                    # report a non-finite position
@@ -157,6 +158,7 @@ class Cell(Node):
         self.state_pub = self.create_publisher(
             FrankaRobotState, PARAMS['tracking_state_topic'], 1)
         self.create_subscription(PoseStamped, PARAMS['equilibrium_topic'], self._eq, 10)
+        self.create_subscription(PoseStamped, '/teleop_node/target_raw', self._raw, 10)
         self.transition_pub = self.create_publisher(
             TransitionEvent, f'/{IMP}/transition_event', 10)
         self.create_timer(0.01, self._arm)
@@ -169,6 +171,20 @@ class Cell(Node):
             self.max_lead = max(self.max_lead, float(np.linalg.norm(self.eq - self.ee)))
             self.eq_log.append((time.monotonic(), self.eq.copy(), (o.x, o.y, o.z, o.w),
                                 msg.header.frame_id, self.ee.copy()))
+
+    def _raw(self, msg):
+        p = msg.pose.position
+        with self.lock:
+            self.raw_log.append((time.monotonic(), np.array([p.x, p.y, p.z]),
+                                 msg.header.frame_id))
+
+    def raws(self):
+        with self.lock:
+            return len(self.raw_log)
+
+    def raw_since(self, n):
+        with self.lock:
+            return self.raw_log[n:]
 
     def _arm(self):
         slew = self.ctl.slew()
@@ -534,7 +550,8 @@ def main():
               r.message if r else 'no reply')
         cell.nan_pose = False
         time.sleep(0.3)
-        check('nothing published before the first START', cell.eqs() == 0, f'{cell.eqs()} msgs')
+        check('nothing published before the first START', cell.eqs() == 0 and cell.raws() == 0,
+              f'{cell.eqs()} equilibria, {cell.raws()} raw targets')
 
         r = call(op.start)
         check('START succeeds', bool(r and r.success), r.message if r else 'no reply')
@@ -544,9 +561,10 @@ def main():
         check('status calibrate_x', wait_for(lambda: mode() == 'calibrate_x', 2), str(op.state()))
 
         # Calibration never moves the arm.
-        n0, p0 = cell.eqs(), cell.pos()
+        n0, r0, p0 = cell.eqs(), cell.raws(), cell.pos()
         check('calibration reaches ready', calibrate(), str(op.state()))
-        check('nothing published while calibrating', cell.eqs() == n0, f'{cell.eqs() - n0} msgs')
+        check('nothing published while calibrating', cell.eqs() == n0 and cell.raws() == r0,
+              f'{cell.eqs() - n0} equilibria, {cell.raws() - r0} raw targets')
         check('the arm did not move while calibrating', np.linalg.norm(cell.pos() - p0) < 1e-4)
         yaw = float(op.status.get('yaw_deg', 'nan'))
         check('the headset yaw is calibrated out', abs(yaw - math.degrees(YAW)) < 1.0,
@@ -730,12 +748,22 @@ def main():
         regrab()
 
         # The lead cap: the hand races ahead of a slew-limited arm.
-        e0 = cell.target()
+        e0, r0, n0 = cell.target(), cell.raws(), cell.eqs()
         with cell.lock:
             cell.max_lead = 0.0
         move([0.0, -0.4, 0.0], 0.4)              # 1 m/s of hand: 0.5 m/s of target
         time.sleep(3.0)
         d = cell.target() - e0
+        # ~/target_raw is the hand's ask: the full 200 mm while the published
+        # target is still held near the arm by the lead cap.
+        raws = cell.raw_since(r0)
+        far = next((e for e in raws if np.linalg.norm(e[1] - e0) >= 0.195), None)
+        eq_then = [e for e in cell.log_since(n0) if far is not None and e[0] <= far[0] + 0.005]
+        lead_then = np.linalg.norm(eq_then[-1][1] - e0) if eq_then else math.nan
+        check("the raw target shows the hand's ask that the lead cap cut",
+              far is not None and lead_then < 0.15,
+              f'raw reached {max((np.linalg.norm(e[1] - e0) for e in raws), default=0) * 1000:.0f}'
+              f' mm while the target was {lead_then * 1000:.0f} mm out')
         # Judged by the arm on every equilibrium it receives, not by the node's
         # own status. 1 mm of slack: the arm moves between the node's read and here.
         check('the target never leads the arm by more than 60 mm',
@@ -750,8 +778,14 @@ def main():
         # The reason shows only while the hand pushes past the wall (the cut
         # moves the anchor), so judge the published target and the clamp event.
         clamps0 = op.events.count(TeleopFeedback.CLAMP_ON)
+        r0, n0 = cell.raws(), cell.eqs()
         move([0.3, 0.0, 0.0], 0.6)
         boxed = op.events.count(TeleopFeedback.CLAMP_ON) > clamps0
+        past = max((e[1][0] for e in cell.raw_since(r0)), default=math.nan)
+        eq_max = max((e[1][0] for e in cell.log_since(n0)), default=math.nan)
+        check('the raw target shows the push past the wall that the box cut',
+              past > BOX_X[1] + 0.001 and eq_max <= BOX_X[1] + 1e-6,
+              f'raw x up to {past:.4f} m, published x up to {eq_max:.4f} m')
         time.sleep(1.5)
         x_eq = cell.target()[0]
         check('the box holds the target at the wall, the arm within friction of it',
@@ -883,11 +917,12 @@ def main():
               was == 'engaged' and r is not None and r.success
               and r.message == 'teleop stopped, gains restored',
               f'was {was}, {r.message if r else "no reply"}')
-        n1 = cell.eqs()
+        n1, r1 = cell.eqs(), cell.raws()
         mover.join()
         time.sleep(0.5)
-        check('nothing published after STOP while the hand moves on', cell.eqs() == n1,
-              f'{cell.eqs() - n1} msgs')
+        check('nothing published after STOP while the hand moves on',
+              cell.eqs() == n1 and cell.raws() == r1,
+              f'{cell.eqs() - n1} equilibria, {cell.raws() - r1} raw targets')
         check('slew and damping restored',
               abs(ctl.slew() - OPERATOR_SLEW) < 1e-9 and abs(ctl.zeta() - OPERATOR_ZETA) < 1e-9,
               f'slew {ctl.slew()}, zeta {ctl.zeta()}')
@@ -920,6 +955,9 @@ def main():
         check(f'every equilibrium is in {BASE} with the tool still pointing down',
               frames == {BASE} and worst < 0.5,
               f'{len(log)} msgs, frames {frames}, worst {worst:.2f} deg')
+        raw_frames = {e[2] for e in cell.raw_since(0)}
+        check(f'every raw target is in {BASE}', raw_frames == {BASE},
+              f'{cell.raws()} msgs, frames {raw_frames}')
         check('node alive throughout', node.poll() is None, f'exit code {node.poll()}')
     finally:
         if node.poll() is None:

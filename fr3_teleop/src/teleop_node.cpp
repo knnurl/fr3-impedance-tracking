@@ -254,6 +254,9 @@ public:
 
         eq_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(params_.equilibrium_topic,
                                                                     rclcpp::QoS(1));
+        // The hand's target before the box and the lead cap, for the record.
+        target_raw_pub_ =
+            create_publisher<geometry_msgs::msg::PoseStamped>("~/target_raw", rclcpp::QoS(10));
         status_pub_ = create_publisher<DiagnosticStatus>(
             "~/status", rclcpp::QoS(1).reliable().transient_local());
         // Events for the operator's hand; the bridge forwards them to the page.
@@ -895,6 +898,9 @@ private:
             if (c.act != Command::Act::kNone) {
                 publish_equilibrium(c.eq);
             }
+            if (c.target_raw) {
+                publish_pose(*target_raw_pub_, *c.target_raw);
+            }
             if (c.fault && c.event != Command::Event::kNone) {
                 RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
@@ -1005,7 +1011,10 @@ private:
         feedback_pub_->publish(msg);
     }
 
-    void publish_equilibrium(const tf2::Transform &pose)
+    void publish_equilibrium(const tf2::Transform &pose) { publish_pose(*eq_pub_, pose); }
+
+    void publish_pose(rclcpp::Publisher<geometry_msgs::msg::PoseStamped> &pub,
+                      const tf2::Transform &pose)
     {
         geometry_msgs::msg::PoseStamped msg;
         msg.header.stamp = get_clock()->now();
@@ -1014,7 +1023,7 @@ private:
         tf2::Transform normalised = pose;
         normalised.setRotation(pose.getRotation().normalized());
         tf2::toMsg(normalised, msg.pose);
-        eq_pub_->publish(msg);
+        pub.publish(msg);
     }
 
     // ── ~/status ────────────────────────────────────────────────────────
@@ -1087,6 +1096,7 @@ private:
     std::mutex others_mutex_;
     std::map<std::string, std::string> other_state_;  // status topic -> its last state
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr eq_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_raw_pub_;
     rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
     rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;
     rclcpp::AsyncParametersClient::SharedPtr param_client_;

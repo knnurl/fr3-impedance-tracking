@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -308,6 +309,12 @@ struct Command
     std::string reason;
     bool fault{false};
     Event event{Event::kNone};
+    // Where the hand asked the arm to go this tick, before the box and the
+    // lead cap cut it (in the session's orientation). For the record only:
+    // the node publishes it beside the equilibrium so a bag shows what each
+    // limit took away. Empty when no target was computed (calibrating,
+    // released, a fault).
+    std::optional<tf2::Transform> target_raw;
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -440,6 +447,10 @@ private:
                 break;
         }
         const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * cfg_.scale;
+        std::optional<tf2::Transform> raw;
+        if (finite_vec(want)) {
+            raw = tf2::Transform(anchor_.getRotation(), want);
+        }
         std::string box_why, lead_why;
         const tf2::Vector3 boxed = box_target(want, cfg_, &box_why);
         const tf2::Vector3 p = lead_target(boxed, measured_ee.getOrigin(), cfg_, &lead_why);
@@ -453,11 +464,11 @@ private:
         if (veto) {
             const std::string no = veto(eq);
             if (!no.empty()) {
-                if (vetoed_) {
-                    return none(no, true);  // the hold already went out
-                }
+                // A second veto in a row publishes nothing: the hold already went out.
+                Command c = vetoed_ ? none(no, true) : hold(measured_ee, no, true);
                 vetoed_ = true;
-                return hold(measured_ee, no, true);
+                c.target_raw = raw;
+                return c;
             }
         }
         vetoed_ = false;
@@ -466,7 +477,9 @@ private:
         // wall moves the arm at once, instead of first unwinding the overshoot.
         // The lead cut stays in it, so the arm catches up with a fast hand.
         anchor_.setOrigin(anchor_.getOrigin() + (boxed - want));
-        return {Command::Act::kPublish, eq, cut, false, event};
+        Command c{Command::Act::kPublish, eq, cut, false, event};
+        c.target_raw = raw;
+        return c;
     }
 
     // Events on edges: a fault when one begins, a clamp when it begins and ends.

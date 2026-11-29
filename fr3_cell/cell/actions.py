@@ -106,9 +106,10 @@ class Recorder:
               core.POSE_TOPIC, core.RAW_POSE_TOPIC, core.POSE_QUALITY_TOPIC,
               '/parameter_events', '/franka_gripper/joint_states',
               # TELEOP: the headset as received, the link numbers, the node's
-              # word and its feedback - the demonstration record for later.
+              # word and its feedback, and the hand's target before the limits
+              # cut it - the demonstration record, and what teleop_metrics reads.
               core.TELEOP_INPUT_TOPIC, core.TELEOP_LINK_TOPIC, core.TELEOP_STATUS_TOPIC,
-              core.TELEOP_FEEDBACK_TOPIC]
+              core.TELEOP_FEEDBACK_TOPIC, core.TELEOP_TARGET_RAW_TOPIC]
 
     def __init__(self):
         self.proc, self.t0, self.path = None, None, None
