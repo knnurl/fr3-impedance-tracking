@@ -23,8 +23,8 @@ what comes out. It checks the page is served, the hello, an echo per frame,
 every XrInput field, that teleop_node receives the frames (topic, type and
 QoS all match), the link numbers, that bad frames are dropped without
 dropping the page, feedback to the page, a second page taking over, that
-nothing off loopback can connect, that a busy port fails loudly, and a clean
-shutdown.
+nothing off loopback can connect, that a busy port fails loudly, a clean
+shutdown, and the Wi-Fi route: https and wss with a self-signed certificate.
 
 ISOLATED: ROS_DOMAIN_ID 89, loopback-only DDS, re-executing itself if
 started anywhere else. Nothing here can reach a robot. Exit code 0 only if
@@ -32,10 +32,13 @@ every check passes.
 """
 
 import asyncio
+import http.client
 import json
 import os
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -244,6 +247,66 @@ async def run_checks(check, w, ws_port, http_port, page_text):
         check('not reachable off loopback', refused, f'tried {ip}:{ws_port}')
 
 
+def tls_checks(check, bridge_exe, web, page_text, log_dir):
+    """The Wi-Fi route: with tls_cert and tls_key, https and wss only."""
+    if shutil.which('openssl') is None:
+        check('https and wss (openssl makes the test certificate)', False, 'no openssl')
+        return
+    cert, key = os.path.join(log_dir, 'cert.pem'), os.path.join(log_dir, 'key.pem')
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=127.0.0.1', '-keyout', key, '-out', cert],
+                   check=True, capture_output=True)
+    ws_port, http_port = free_port(), free_port()
+    cmd = [bridge_exe, '--ros-args', '-p', f'ws_port:={ws_port}', '-p',
+           f'http_port:={http_port}', '-p', f'web_dir:={web}', '-p', f'tls_cert:={cert}']
+    half = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    check('tls_cert without tls_key stops the bridge with an error',
+          half.returncode == 1 and 'go together' in half.stdout + half.stderr,
+          f'exit {half.returncode}')
+    log_path = os.path.join(log_dir, 'xr_bridge_tls.out')
+    with open(log_path, 'w') as log:
+        bridge = subprocess.Popen(cmd + ['-p', f'tls_key:={key}'], stdout=log,
+                                  stderr=subprocess.STDOUT)
+    try:
+        for _ in range(100):
+            with socket.socket() as s:
+                if s.connect_ex(('127.0.0.1', ws_port)) == 0:
+                    break
+            time.sleep(0.1)
+        trust_any = ssl.create_default_context()   # as the operator accepting the warning
+        trust_any.check_hostname = False
+        trust_any.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(f'https://127.0.0.1:{http_port}/index.html', timeout=5,
+                                    context=trust_any) as r:
+            body = r.read().decode()
+        check('https: the page is served', body == page_text)
+        try:
+            urllib.request.urlopen(f'http://127.0.0.1:{http_port}/index.html', timeout=5)
+            plain = 'served'
+        except (OSError, http.client.HTTPException) as e:
+            plain = f'refused ({type(e).__name__})'
+        check('https: the page is not served in the clear', plain.startswith('refused'), plain)
+
+        async def hello_over_wss():
+            async with websockets.connect(f'wss://127.0.0.1:{ws_port}', ssl=trust_any,
+                                          open_timeout=5) as ws:
+                return json.loads(await asyncio.wait_for(ws.recv(), 5))
+        hello = asyncio.run(hello_over_wss())
+        check('wss: hello on connect', hello == {'type': 'hello', 'version': 1}, str(hello))
+    finally:
+        bridge.send_signal(signal.SIGINT)
+        try:
+            bridge.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            bridge.kill()
+    with open(log_path) as f:
+        text = f.read()
+    check('the ready line gives the https and wss addresses',
+          'page https://localhost:' in text and 'WebSocket wss://localhost:' in text)
+    check('a refused handshake is one log line, not a traceback',
+          'page request from 127.0.0.1 failed' in text and 'Traceback' not in text)
+
+
 def main():
     uri = os.environ.get('CYCLONEDDS_URI', '')
     if os.environ.get('ROS_DOMAIN_ID') != DOMAIN or 'fr3_bridge_smoke_dds_' not in uri:
@@ -303,6 +366,7 @@ def main():
         except subprocess.TimeoutExpired:
             code = None
         check('bridge stops cleanly on Ctrl-C', code == 0, f'exit {code}')
+        tls_checks(check, bridge_exe, web, page_text, log_dir)
     finally:
         for p in (bridge, node):
             if p.poll() is None:

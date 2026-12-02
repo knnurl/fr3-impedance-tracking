@@ -288,7 +288,9 @@
     if (st.xr === 'insecure') {
       return {tone: 'bad', title: 'Open this page from localhost',
         detail: 'WebXR needs a secure page. Run quest_usb.sh on the PC, then open ' +
-          'http://localhost:' + st.pagePort + ' in the Quest Browser.'};
+          'http://localhost:' + st.pagePort + ' in the Quest Browser. Over Wi-Fi ' +
+          '(no adb), start xr_bridge with tls_cert and tls_key and open the https ' +
+          'address it prints.'};
     }
     if (st.xr === 'none' || st.xr === 'unsupported') {
       return {tone: 'bad', title: 'No VR here',

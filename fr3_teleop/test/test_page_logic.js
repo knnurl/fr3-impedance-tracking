@@ -207,6 +207,7 @@ test('summary: the first problem wins', () => {
     pagePort: '8080'}, o));
   assert.strictEqual(s({xr: 'insecure', link: 'down'}).title, 'Open this page from localhost');
   assert.ok(s({xr: 'insecure'}).detail.includes('http://localhost:8080'));
+  assert.ok(s({xr: 'insecure'}).detail.includes('tls_cert'));   // the Wi-Fi route
   assert.strictEqual(s({xr: 'none', link: 'down'}).title, 'No VR here');
   assert.strictEqual(s({xr: 'unsupported'}).title, 'No VR here');
   assert.strictEqual(s({link: 'mismatch'}).tone, 'bad');
