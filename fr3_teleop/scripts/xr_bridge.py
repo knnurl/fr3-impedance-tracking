@@ -16,6 +16,8 @@
 """xr_bridge: the WebXR page's WebSocket to ROS 2, and teleop feedback back.
 
     ros2 run fr3_teleop xr_bridge      # page on http://localhost:8080, WebSocket on 8765
+    ros2 run fr3_teleop xr_bridge --ros-args -p host:=<PC address on a private hotspot> \
+        -p tls_cert:=cert.pem -p tls_key:=key.pem    # over Wi-Fi: https and wss
 
 It serves the page, takes one JSON frame per XR frame (fr3_teleop_bridge/
 protocol.py), stamps it on arrival and publishes it as XrInput on
@@ -27,9 +29,13 @@ and round trip on ~/link once a second (the numbers M1 asks for).
 It decides nothing about motion: that is teleop_node's job, and every frame
 it publishes is exactly what the page sent, or nothing.
 
-It listens on 127.0.0.1 only. Over USB, adb reverse delivers the headset's
+It listens on 127.0.0.1 by default. Over USB, adb reverse delivers the headset's
 connections to localhost, and nobody else on the network may feed a robot
-controller. One page at a time: a newer one replaces the old, which gets a
+controller. A headset without developer mode has no adb: it must come over
+Wi-Fi, on a private hotspot only. WebXR needs a secure page and only localhost
+is secure over plain http, so it then serves https and wss with a certificate
+(self-signed is fine: the operator accepts it once in the Quest Browser).
+One page at a time: a newer one replaces the old, which gets a
 "bye" and is closed, so two tabs can never interleave frames.
 """
 
@@ -38,6 +44,8 @@ import functools
 import http.server
 import logging
 import os
+import ssl
+import sys
 import threading
 import time
 
@@ -63,12 +71,31 @@ LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 class QuietFiles(http.server.SimpleHTTPRequestHandler):
     """The page's files, never cached, so a reload always gets the latest."""
 
+    timeout = 10.0   # a connection that never speaks frees its thread
+
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
         super().end_headers()
 
     def log_message(self, *args):
         pass  # one line per request would bury the bridge's own log
+
+
+class PageServer(http.server.ThreadingHTTPServer):
+    """The page over http, or https given a TLS context. The handshake runs in
+    the request's own thread, so a connection that never speaks cannot stall
+    the others, and a browser refusing a self-signed certificate is one log
+    line, not a traceback."""
+
+    def __init__(self, address, handler, tls, log):
+        super().__init__(address, handler)
+        self.log = log
+        if tls is not None:
+            self.socket = tls.wrap_socket(self.socket, server_side=True,
+                                          do_handshake_on_connect=False)
+
+    def handle_error(self, request, client_address):
+        self.log(f'page request from {client_address[0]} failed: {sys.exc_info()[1]}')
 
 
 class OneLineToRos(logging.Handler):
@@ -96,6 +123,9 @@ class Bridge(Node):
         self.http_port = self.declare_parameter('http_port', 8080).value
         web_dir = self.declare_parameter('web_dir', '').value
         self.web_dir = web_dir or os.path.join(get_package_share_directory('fr3_teleop'), 'web')
+        self.tls_cert = self.declare_parameter('tls_cert', '').value
+        self.tls_key = self.declare_parameter('tls_key', '').value
+        self.tls = None                # set by start() when serving https and wss
         feedback_topic = self.declare_parameter(
             'feedback_topic', '/teleop_node/feedback').value
         self.pub = self.create_publisher(XrInput, '~/xr_input', 10)
@@ -119,9 +149,15 @@ class Bridge(Node):
             self.get_logger().warning(
                 f'listening on {self.host}, not loopback: anyone who can reach it can feed '
                 'the teleop node. Use this only on a private link.')
+        if bool(self.tls_cert) != bool(self.tls_key):
+            raise RuntimeError('tls_cert and tls_key go together: give both or neither')
+        if self.tls_cert:
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.load_cert_chain(self.tls_cert, self.tls_key)
         if os.path.isdir(self.web_dir):
             files = functools.partial(QuietFiles, directory=self.web_dir)
-            self.httpd = http.server.ThreadingHTTPServer((self.host, self.http_port), files)
+            self.httpd = PageServer((self.host, self.http_port), files, self.tls,
+                                    self.get_logger().warning)
             threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         else:
             self.get_logger().warning(f'no page to serve: {self.web_dir} does not exist')
@@ -145,7 +181,8 @@ class Bridge(Node):
 
     async def _serve(self, ready):
         self._stop = asyncio.Event()
-        async with websockets.serve(self._handler, self.host, self.ws_port, max_size=65536):
+        async with websockets.serve(self._handler, self.host, self.ws_port, max_size=65536,
+                                    ssl=self.tls):
             ready.set()
             await self._stop.wait()
 
@@ -266,10 +303,20 @@ def main():
         node.destroy_node()
         rclpy.try_shutdown()
         return 1
-    page = (f'http://localhost:{node.http_port}' if node.httpd else 'no page served')
+    local = node.host in LOOPBACK
+    where = 'localhost' if local else node.host
+    page_scheme, ws_scheme = ('https', 'wss') if node.tls else ('http', 'ws')
+    page = (f'{page_scheme}://{where}:{node.http_port}' if node.httpd else 'no page served')
+    if local:
+        how = 'Over USB run quest_usb.sh first, then open the page in the Quest Browser.'
+    elif node.tls:
+        how = ('Open the page in the Quest Browser and accept the certificate warning; if '
+               f'the page says the bridge is down, open https://{where}:{node.ws_port} once '
+               'and accept it there too.')
+    else:
+        how = 'Without tls_cert and tls_key, WebXR refuses this page off localhost.'
     node.get_logger().info(
-        f'ready: page {page}, WebSocket ws://localhost:{node.ws_port}. Over USB run '
-        f'quest_usb.sh first, then open the page in the Quest Browser.')
+        f'ready: page {page}, WebSocket {ws_scheme}://{where}:{node.ws_port}. {how}')
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

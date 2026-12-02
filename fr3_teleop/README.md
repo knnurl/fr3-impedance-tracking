@@ -27,6 +27,23 @@ WebXR accepts as a secure context. `quest_usb.sh --off` undoes the port maps
 and the proximity override. `teleop_node` is started by the cell (its
 `~/start_teleop` is the panel's TELEOP button).
 
+Without developer mode (no adb), over Wi-Fi, on a private network only (a
+phone hotspot both join, not a campus network). WebXR treats only localhost as
+secure over plain http, so the bridge serves https and wss with a self-signed
+certificate:
+
+```bash
+mkdir -p ~/.config/fr3_teleop/tls && cd ~/.config/fr3_teleop/tls
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=fr3-teleop" \
+  -addext "subjectAltName=IP:<PC address>" -keyout key.pem -out cert.pem
+ros2 run fr3_teleop xr_bridge --ros-args -p host:=<PC address> \
+  -p tls_cert:=$HOME/.config/fr3_teleop/tls/cert.pem -p tls_key:=$HOME/.config/fr3_teleop/tls/key.pem
+```
+
+Open `https://<PC address>:8080` and accept the certificate warning once. With
+no adb there is no `--awake`: cover the proximity sensor with opaque tape, or
+wear the headset (Enter AR shows the room).
+
 The first time with a headset and the arm: [docs/teleop_bringup.md](../docs/teleop_bringup.md),
 the stages and what each must show.
 
@@ -92,11 +109,14 @@ to the DOM, the socket and WebXR.
   numbers M1 asks for.
 - **Feedback to the hand:** `teleop_node`'s `~/feedback` events go to the
   page, which plays them on the controller.
-- **Loopback only** (`host` 127.0.0.1) and **one page at a time**: a newer
-  page replaces the old one, which is told and closed.
+- **Loopback by default** (`host` 127.0.0.1) and **one page at a time**: a
+  newer page replaces the old one, which is told and closed. Any other `host`
+  logs a warning: anyone who can reach it can feed the teleop node.
+- **https and wss** when `tls_cert` and `tls_key` are both given (one without
+  the other refuses to start), for the Wi-Fi route above.
 
 Parameters: `host`, `ws_port` (8765), `http_port` (8080), `web_dir` (the
-installed `web/`), `feedback_topic`. The ports must match `quest_usb.sh`
+installed `web/`), `feedback_topic`, `tls_cert`, `tls_key`. The ports must match `quest_usb.sh`
 (`PAGE_PORT`, `WS_PORT`). The installed `xr_bridge` is a copy, not a symlink:
 rebuild after editing `scripts/xr_bridge.py`. Tested with `websockets` 16.0;
 the handler also takes the extra argument that versions before 10.1 pass.

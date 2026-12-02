@@ -26,7 +26,9 @@
 
   const query = new URLSearchParams(location.search);
   const WS_PORT = Number(query.get('ws')) || 8765;
-  const WS_URL = 'ws://' + (location.hostname || 'localhost') + ':' + WS_PORT;
+  // A page served over https (Wi-Fi, no adb) may only open a wss socket.
+  const WS_SCHEME = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const WS_URL = WS_SCHEME + (location.hostname || 'localhost') + ':' + WS_PORT;
   const PAGE_PORT = location.port || '8080';
   // A frame is skipped, not queued, once this much is waiting in the socket:
   // a late frame is worse than a lost one, and the bridge counts lost ones.
@@ -370,7 +372,7 @@
 
   // ── start ──────────────────────────────────────────────────────────────
 
-  ui.where.textContent = WS_URL.replace('ws://', '');
+  ui.where.textContent = WS_URL.replace(WS_SCHEME, '');
   ui.enterVr.addEventListener('click', () => enter('immersive-vr'));
   ui.enterAr.addEventListener('click', () => enter('immersive-ar'));
   ui.reconnect.addEventListener('click', () => {
