@@ -497,10 +497,11 @@ struct Command
     double swivel_rps{0.0};
     // Y was pressed: the node asks the panel to start or stop an EPISODE.
     bool episode_toggle{false};
-    // The left grip held and its stick pushed sideways: the Hand's fingers
-    // jog, +1 opening, -1 closing, 0 still. The node starts a move on a
-    // change to +-1 and stops the fingers where they are on a change to 0.
-    int gripper_jog{0};
+    // The left grip held and its stick pushed sideways: how fast the Hand's
+    // width should change, -1 (closing at full speed) to +1 (opening), 0
+    // still. The node moves a target width at this rate and the fingers
+    // after it.
+    double gripper_jog{0.0};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -600,6 +601,7 @@ public:
 private:
     Command step(const Input &in, const tf2::Transform &measured_ee, const Veto &veto)
     {
+        quiet_fault_ = false;
         if (!finite_pose(measured_ee)) {
             has_prev_ = false;
             drop_clutch();
@@ -646,6 +648,9 @@ private:
                     }
                     c.swivel_rps = elbow(in, false);
                     c.gripper_jog = n.jog;
+                    // Not driving: a lost right controller is said on the
+                    // panel, not buzzed into the hand.
+                    quiet_fault_ = !engaged;
                 }
             }
             return c;
@@ -789,7 +794,7 @@ private:
             c = nudge_ready(n, measured_ee, veto, {});
         }
         c.gripper = hand;
-        c.gripper_jog = hand == Command::Gripper::kNone ? n.jog : 0;  // a trigger press wins
+        c.gripper_jog = hand == Command::Gripper::kNone ? n.jog : 0.0;  // a trigger press wins
         c.speed_mps = speed;
         c.swivel_rps = elbow(in, c.fault);
         c.episode_toggle = y_press && !y_release_required_;
@@ -837,7 +842,7 @@ private:
     {
         double dz{0.0};      // m this tick, back along the tool's z
         double dtheta{0.0};  // rad this tick, about the tool's own z
-        int jog{0};          // the Hand: +1 open, -1 close (the left grip held)
+        double jog{0.0};     // the Hand's rate, -1 close to +1 open (the left grip held)
         bool active() const { return dz != 0.0 || dtheta != 0.0; }
     };
 
@@ -870,7 +875,7 @@ private:
         if (left_squeezed_) {
             n.dtheta = 0.0;
             if (std::abs(x) > std::abs(y) && ux != 0.0) {
-                n.jog = ux > 0.0 ? 1 : -1;
+                n.jog = ux;
                 hand_closed_ = false;  // jogged: the trigger's next press grasps
             }
         }
@@ -1052,7 +1057,7 @@ private:
     Command finish(Command c)
     {
         if (c.fault) {
-            if (!in_fault_ && c.event == Command::Event::kNone) {
+            if (!in_fault_ && c.event == Command::Event::kNone && !quiet_fault_) {
                 c.event = Command::Event::kFault;
             }
             in_fault_ = true;
@@ -1262,7 +1267,8 @@ private:
     double late_s_{0.0};
     bool dragging_{false};
     bool vetoed_{false};
-    bool in_fault_{false};  // for edge-only fault and clamp events
+    bool in_fault_{false};     // for edge-only fault and clamp events
+    bool quiet_fault_{false};  // this step's fault is the right hand's, while not driving
     bool clamped_{false};
     tf2::Vector3 drag_start_;
     double yaw_{NAN};

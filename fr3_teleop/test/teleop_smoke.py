@@ -1241,6 +1241,23 @@ def main():
               and quat_angle_deg(eq_q, held) < 0.1,
               f'{quat_angle_deg(eq_q, held):.2f} deg')
 
+        # A held: translation locked, and the arm stiffer in translation
+        # until it is let go.
+        stiff = [max(k, PARAMS['teleop_lock_k_pos']) for k in COMMISSION]
+        k = len(op.events)
+        with hs.lock:
+            hs.a = True
+        check('A held locks the translation and stiffens the arm',
+              event_after(k, TeleopFeedback.TRANSLATION_LOCKED)
+              and wait_for(lambda: ctl.k_pos() == stiff, 2), str(ctl.k_pos()))
+        k = len(op.events)
+        with hs.lock:
+            hs.a = False
+        check('letting A go unlocks it and puts the operator\'s stiffness back',
+              event_after(k, TeleopFeedback.TRANSLATION_UNLOCKED)
+              and wait_for(lambda: ctl.k_pos() == COMMISSION, 2)
+              and TeleopFeedback.ROTATION_LOCKED not in op.events[k:], str(ctl.k_pos()))
+
         # The speed: one flick of the stick, one step of the controller's slew.
         def flick(direction):                    # -1 up (faster), +1 down, as WebXR
             with hs.lock:
@@ -1353,25 +1370,26 @@ def main():
         check('the left stick up, grip released: the tool rises at the nudge speed',
               abs(rise - PARAMS['teleop_nudge_max_mps']) < 0.006, f'{rise * 1000:.1f} mm in 1 s')
 
-        # The left grip held, its stick sideways: the Hand jogs, a move at the
-        # jog speed while the stick is over, stopped where it is when it rests.
+        # The left grip held, its stick sideways: a target width moves at the
+        # jog speed and the fingers follow in short moves, never cancelled.
         with hand.lock:
-            hand.slow = True                     # still moving when the stick comes back
-            n_goals, cancelled = len(hand.goals), hand.cancelled
+            n_goals, cancelled, w0 = len(hand.goals), hand.cancelled, hand.width
         with hs.lock:
             hs.left_grip, hs.left_x = 1.0, -1.0  # left: close
         time.sleep(0.5)
         with hs.lock:
             hs.left_x = 0.0
-        time.sleep(0.5)
+        time.sleep(1.0)                          # the last move finishes
         with hs.lock:
             hs.left_grip = 0.0
         with hand.lock:
-            hand.slow = False
             goals, stopped, width = hand.goals[n_goals:], hand.cancelled - cancelled, hand.width
-        check('left grip + stick left jogs the Hand closed and stops it at rest',
-              goals == [('move', 0.0, PARAMS['teleop_gripper_jog_mps'])] and stopped == 1
-              and 0.0 < width < 0.08, f'goals {goals}, cancelled {stopped}, width {width:.3f}')
+        want = w0 - 0.5 * PARAMS['teleop_gripper_jog_mps']
+        check('left grip + stick left jogs the Hand closed, to where the stick took it',
+              len(goals) >= 1 and all(g[0] == 'move' for g in goals) and stopped == 0
+              and abs(width - want) < 0.006,
+              f'{len(goals)} goals, cancelled {stopped}, width {width * 1000:.1f} mm '
+              f'(want ~{want * 1000:.1f})')
 
         # Y: teleop_node asks the panel for an EPISODE, once per press.
         n_asks = op.episode_asks

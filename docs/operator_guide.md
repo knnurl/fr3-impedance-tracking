@@ -218,8 +218,8 @@ Things to know:
   own axis (up backs it away from the fingertips: straight up with the tool
   pointing down), sideways to twist it about that axis. Hold the **left
   grip** and push the left stick sideways to open (right) or close (left)
-  the gripper a little at a time; it stops where it is when the stick comes
-  back. That is a gentle move, not a grasp: press the trigger to grip a part
+  the gripper a little at a time; it follows the stick in short steps and
+  stops where the stick left it. That is a gentle move, not a grasp: press the trigger to grip a part
   firmly. Press **Y** to start or stop an EPISODE
   recording; the controller tells you which. In TELEOP
   the panel's marker section shows the speed with a

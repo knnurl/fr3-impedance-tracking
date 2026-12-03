@@ -146,7 +146,10 @@ the handler also takes the extra argument that versions before 10.1 pass.
   translation until it is released: the hand only turns the tool, about a
   pivot `teleop_pivot_m` along the tool's z from the TCP (0 = the TCP; the
   panel's drawer sets it, live, and a new value counts from the next grip
-  release). Each lock change re-anchors, so nothing jumps. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
+  release). Each lock change re-anchors, so nothing jumps. While A is held
+  each `k_pos_tool` axis is raised to at least `teleop_lock_k_pos` (1500
+  N/m), so friction leaves the TCP about a fifth as far off; the operator's
+  stiffness is back at the release, a fault or STOP. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
   `teleop_scale`, re-anchoring the same way.
 - **The elbow on the right stick's x.** Past `teleop_stick_deadband` (0.2),
   and only while the push is mostly sideways (the y axis is the speed's), it
@@ -159,12 +162,16 @@ the handler also takes the extra argument that versions before 10.1 pass.
   backs it away from the fingertips), x a twist about that z (up to
   `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the joint-limit
   veto; with the right grip held it adds to the hand's motion. With the
-  **left grip** held, x jogs the Franka Hand instead (right opens, left
-  closes, at `teleop_gripper_jog_mps`, 0.03 m/s): a move toward the end of
-  the travel while the stick is over, stopped where the fingers are when it
-  rests. A jog is a move, not a grasp; the trigger's next press grasps.
+  **left grip** held, x jogs the Franka Hand instead: it moves a target
+  width (right opens) at up to `teleop_gripper_jog_mps` (0.05 m/s), and the
+  fingers follow in short moves to it, the next when the last has finished.
+  Never a cancel: the Hand takes over a second to honour one. A move that
+  ends short (a part) holds the fingers until the stick has rested. A jog is
+  a move, not a grasp; the trigger's next press grasps.
   **Y** asks the panel for an EPISODE click on `~/episode_toggle`; the panel
   answers EPISODE_STARTED, EPISODE_STOPPED or EPISODE_REFUSED on `~/feedback`.
+- A lost right controller buzzes it only while driving or calibrating; in
+  READY it is said on the panel only.
 - The sticks and buttons count in READY and ENGAGED only. A stale, late or
   hidden frame stops them, and after one each must be back at rest first. A
   lost right controller holds the arm but leaves the left stick and the elbow

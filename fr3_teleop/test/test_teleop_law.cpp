@@ -2043,22 +2043,24 @@ TEST(Jog, TheLeftGripTurnsTheTwistIntoTheHandsJog)
     f.left_grip = 1.0;
     f.left_x = 1.0;  // right: open
     Command c = tick(s, f);
-    EXPECT_EQ(c.gripper_jog, 1);
+    EXPECT_DOUBLE_EQ(c.gripper_jog, 1.0);
     EXPECT_EQ(c.act, Command::Act::kNone);  // the tool does not twist
     f.left_x = -1.0;                        // left: close
-    EXPECT_EQ(tick(s, f).gripper_jog, -1);
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, -1.0);
+    f.left_x = 0.6;  // part way: in proportion past the deadband
+    EXPECT_NEAR(tick(s, f).gripper_jog, (0.6 - 0.2) / 0.8, 1e-9);
     f.left_x = 0.0;  // back: still
-    EXPECT_EQ(tick(s, f).gripper_jog, 0);
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, 0.0);
     f.left_x = -0.9;  // mostly up: the height, not the Hand
     f.left_y = -1.0;
     c = tick(s, f);
-    EXPECT_EQ(c.gripper_jog, 0);
+    EXPECT_DOUBLE_EQ(c.gripper_jog, 0.0);
     EXPECT_EQ(c.act, Command::Act::kPublish);
     f.left_y = 0.0;
     f.left_grip = 0.0;  // the grip let go: x twists again
     f.left_x = 1.0;
     c = tick(s, f);
-    EXPECT_EQ(c.gripper_jog, 0);
+    EXPECT_DOUBLE_EQ(c.gripper_jog, 0.0);
     EXPECT_EQ(c.act, Command::Act::kPublish);
 }
 
@@ -2069,11 +2071,11 @@ TEST(Jog, WhileDrivingTooAndATriggerPressWins)
     engaged(s, f);
     f.left_grip = 1.0;
     f.left_x = -1.0;
-    EXPECT_EQ(tick(s, f).gripper_jog, -1);
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, -1.0);
     f.trigger = 1.0;  // jogged: the next press grasps
     Command c = tick(s, f);
     EXPECT_EQ(c.gripper, Command::Gripper::kClose);
-    EXPECT_EQ(c.gripper_jog, 0);
+    EXPECT_DOUBLE_EQ(c.gripper_jog, 0.0);
 }
 
 TEST(Jog, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
@@ -2082,17 +2084,17 @@ TEST(Jog, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
     Session s = start(f);
     f.left_grip = 1.0;
     f.left_x = 1.0;
-    EXPECT_EQ(tick(s, f).gripper_jog, 0);  // calibrating
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, 0.0);  // calibrating
     calibrate(s, f, 0.0);
     f.left_grip = 1.0;
     f.left_x = 1.0;
-    EXPECT_EQ(tick(s, f).gripper_jog, 1);
-    EXPECT_EQ(s.tick(f.stall(1.0), kArm).gripper_jog, 0);  // stale: the fingers stop
-    EXPECT_EQ(tick(s, f).gripper_jog, 0);                  // fresh, the stick still over
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, 1.0);
+    EXPECT_DOUBLE_EQ(s.tick(f.stall(1.0), kArm).gripper_jog, 0.0);  // stale: the fingers stop
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, 0.0);                  // fresh, the stick still over
     f.left_x = 0.0;
     tick(s, f);
     f.left_x = 1.0;
-    EXPECT_EQ(tick(s, f).gripper_jog, 1);
+    EXPECT_DOUBLE_EQ(tick(s, f).gripper_jog, 1.0);
 }
 
 TEST(Jog, TheRightControllerLostStillLetsTheLeftJog)
@@ -2105,7 +2107,21 @@ TEST(Jog, TheRightControllerLostStillLetsTheLeftJog)
     f.left_x = 1.0;
     const Command c = tick(s, f);
     EXPECT_TRUE(c.fault);
-    EXPECT_EQ(c.gripper_jog, 1);
+    EXPECT_DOUBLE_EQ(c.gripper_jog, 1.0);
+    EXPECT_NE(c.event, Command::Event::kFault);  // not driving: no buzz for the right hand
+}
+
+TEST(Jog, ALostRightHandBuzzesWhileDrivingAndCalibrating)
+{
+    Feed f;
+    Session s = start(f);
+    f.tracked = false;
+    EXPECT_EQ(tick(s, f).event, Command::Event::kFault);  // calibrating
+    Feed g;
+    Session t = start(g);
+    engaged(t, g);
+    g.tracked = false;
+    EXPECT_EQ(tick(t, g).event, Command::Event::kFault);  // driving
 }
 
 TEST(Nudge, StaysInTheBox)
