@@ -16,6 +16,7 @@
 slider/preset maps. Pure functions of a Snap - no ROS, robot or display."""
 
 import dataclasses
+import math
 import pathlib
 
 import pytest
@@ -340,11 +341,21 @@ def test_vision_events():
     assert 'jumped' in L.vision_event(position(jump_mm=ST.pose_jump_mm + 5), ST)
 
 
-def test_joint_proximity_names_the_worst_joint():
+def test_joint_nearest_limit_names_the_joint_with_least_room():
     limits = [(-2.0, 2.0), (-1.0, 1.0)]
-    j, pct = L.joint_proximity([0.5, 0.95], limits)
-    assert j == 2 and pct == pytest.approx(95.0)
-    assert L.joint_proximity(None, limits) is None
+    j, room = L.joint_nearest_limit([0.5, 0.95], limits)
+    assert j == 2 and room == pytest.approx(math.degrees(0.05))
+    assert L.joint_nearest_limit(None, limits) is None
+
+
+def test_joint_nearest_limit_is_room_not_share_of_range():
+    """The arm on 2026-12-03 at 60 s: % from centre named J5 (71 %) while
+    J4 had the least room (31.6 deg). Room is what the joint guard acts on."""
+    lo = [-2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159]
+    hi = [2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159]
+    q = [0.0, -0.5, 0.0, -2.4907, math.radians(-114.2), 2.6, math.radians(2.9)]
+    j, room = L.joint_nearest_limit(q, list(zip(lo, hi)))
+    assert j == 4 and room == pytest.approx(math.degrees(-2.4907 + 3.0421))
 
 
 def test_workspace_box():

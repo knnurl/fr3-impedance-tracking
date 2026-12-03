@@ -115,7 +115,7 @@ class Settings:
     push_limit_n: float = 10.0          # core.PUSH_LIMIT_N
     controller_max_force_n: float = 30.0
     lead_warn_mm: float = 20.0
-    joint_warn_pct: float = 90.0
+    joint_warn_deg: float = 16.0
     box_x: tuple = (0.20, 0.80)
     box_y: tuple = (-0.45, 0.45)
     box_z_max: float = 0.80
@@ -160,7 +160,7 @@ class Snap:
     tcp: tuple = None                   # (x, y, z) m in fr3_link0
     force: tuple = None                 # o_f_ext_hat_k force, N
     dq_max: float = None                # largest |joint velocity|, rad/s
-    joint_pct: tuple = None             # (joint number, % of half-range)
+    joint_room: tuple = None            # (joint number, degrees to its nearer limit)
     errors: tuple = ()                  # current_errors flags that are set
     last_errors: tuple = ()             # last_motion_errors flags that are set
     # controller manager: {name: state}, None when it has not answered lately
@@ -971,17 +971,18 @@ def marker_loss_action(policy, is_tracking, marker_age, loss_ms):
     return None
 
 
-def joint_proximity(q, limits):
-    """(joint number, % of half-range from centre to the nearer limit) for
-    the worst joint, or None."""
+def joint_nearest_limit(q, limits):
+    """(joint number, degrees to its nearer limit) for the joint with the
+    least room, or None. Room in degrees is what teleop's and TRACK's
+    joint-limit guard acts on; a share of each joint's range named the
+    wrong joint when ranges differ."""
     if not q or not limits:
         return None
-    worst = None
+    nearest = None
     for i, (qi, (lo, hi)) in enumerate(zip(q, limits)):
-        half = (hi - lo) / 2.0
-        if half <= 0:
+        if hi <= lo:
             continue
-        pct = abs(qi - (lo + hi) / 2.0) / half * 100.0
-        if worst is None or pct > worst[1]:
-            worst = (i + 1, pct)
-    return worst
+        room = math.degrees(min(qi - lo, hi - qi))
+        if nearest is None or room < nearest[1]:
+            nearest = (i + 1, room)
+    return nearest

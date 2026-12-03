@@ -1805,11 +1805,11 @@ class MainWindow(QMainWindow):
             *e, mk['err_mm']) if e else '')
         if self.tel_panel.toolTip() != tip:
             self.tel_panel.setToolTip(tip)
-        jp = s.joint_pct
-        set_text(self.joints_lbl, 'joints  —' if jp is None else
-                 f'joints  worst J{jp[0]}  {jp[1]:4.0f} % of range')
+        jr = s.joint_room
+        set_text(self.joints_lbl, 'joints  —' if jr is None else
+                 f'joints  nearest J{jr[0]}  {jr[1]:3.0f}° to limit')
         self.joints_lbl.setStyleSheet(
-            f'color: {T["amber"] if jp and jp[1] >= st.joint_warn_pct else T["ink2"]};')
+            f'color: {T["amber"] if jr and jr[1] <= st.joint_warn_deg else T["ink2"]};')
         if m == 'TORQUE':
             set_text(self.plot_title, 'FORCE + SPRING LEAD  ·  30 s')
             fh = self.b.fhist()
