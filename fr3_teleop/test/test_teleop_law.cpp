@@ -2210,6 +2210,60 @@ TEST(TranslationLock, AWristBehindTheHandIsCutSteadilyNotEveryOtherTick)
     }
 }
 
+// The pivot point while A is held: pivot_m along the tool's z from the TCP.
+tf2::Vector3 pivot_of(const tf2::Transform &eq, double pivot_m)
+{
+    return eq.getOrigin() + tf2::quatRotate(eq.getRotation(), tf2::Vector3(0, 0, pivot_m));
+}
+
+TEST(TranslationLock, AWristLaggingTheCapNeverWalksThePivot)
+{
+    // On the arm, 2026-12-03: pivot 30 mm, the wrist behind the hand, and
+    // the target ran 400 mm off to the box. The pivot must not move at all.
+    Config cfg;
+    cfg.pivot_m = 0.03;
+    Feed f;
+    Session s = start(f, cfg);
+    engaged(s, f);
+    hold_a(s, f, 45);
+    ASSERT_TRUE(s.position_locked());
+    const tf2::Vector3 pivot = pivot_of(kArm, 0.03);
+    for (int i = 0; i < 10; ++i) {  // 30 deg, at a hand's pace
+        f.q = tf2::Quaternion(tf2::Vector3(1.0, 0.0, 0.0), 3 * kDeg) * f.q;
+        tick(s, f);
+    }
+    // About the XR x: a tilt (about the vertical would only twist the tool
+    // about the axis the pivot sits on).
+    for (int i = 0; i < 300; ++i) {  // 3 s with the wrist stuck where it was
+        const Command c = tick(s, f);
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+        ASSERT_LT((pivot_of(c.eq, 0.03) - pivot).length(), 1e-9) << i;
+        ASSERT_LT((c.eq.getOrigin() - kArm.getOrigin()).length(), 2 * 0.03 + 1e-9) << i;
+    }
+}
+
+TEST(TranslationLock, TheTiltBoxNeverWalksThePivotEither)
+{
+    Config cfg;
+    cfg.pivot_m = 0.05;
+    cfg.max_tilt_rad = 10 * kDeg;
+    Feed f;
+    Session s = start(f, cfg);
+    engaged(s, f);
+    hold_a(s, f, 45);
+    const tf2::Vector3 pivot = pivot_of(kArm, 0.05);
+    tf2::Transform arm = kArm;
+    for (int i = 0; i < 200; ++i) {  // into the box and on, the arm following
+        if (i < 15) {
+            f.q = tf2::Quaternion(tf2::Vector3(1.0, 0.0, 0.0), 2 * kDeg) * f.q;
+        }
+        const Command c = tick(s, f, arm);
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+        ASSERT_LT((pivot_of(c.eq, 0.05) - pivot).length(), 1e-9) << i;
+        arm = c.eq;
+    }
+}
+
 TEST(TranslationLock, ANewPivotCountsFromTheNextGrabNeverMidDrive)
 {
     Feed f;

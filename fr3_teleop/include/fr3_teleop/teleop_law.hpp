@@ -993,13 +993,21 @@ private:
         tf2::Quaternion want_q = (turn * anchor_.getRotation()).normalized();
         tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
         // A held: rotation only, about the pivot on the tool's z, pivot_m from
-        // the TCP, where the anchor put it. limit() places the TCP for the
-        // orientation it lets through, so the pivot stays put.
+        // the TCP. The point is fixed once, where the lock (or the grab)
+        // anchored, and never re-derived from the anchor: the box and lead
+        // cuts change the anchor every tick, and a pivot following them walks
+        // away. limit() places the TCP for the orientation it lets through.
         std::optional<tf2::Vector3> pivot;
         if (pos_locked_) {
-            pivot = anchor_.getOrigin() +
+            if (!pivot_point_) {
+                pivot_point_ =
+                    anchor_.getOrigin() +
                     tf2::quatRotate(anchor_.getRotation(), tf2::Vector3(0.0, 0.0, pivot_m_));
+            }
+            pivot = pivot_point_;
             want = *pivot - tf2::quatRotate(want_q, tf2::Vector3(0.0, 0.0, pivot_m_));
+        } else {
+            pivot_point_.reset();
         }
         std::optional<tf2::Transform> raw;
         if (finite_vec(want) && std::isfinite(want_q.w())) {
@@ -1029,7 +1037,11 @@ private:
         // What the box cut off leaves the mapping: hand motion back from a
         // wall moves the arm at once, instead of first unwinding the overshoot.
         // The lead cut stays in it, so the arm catches up with a fast hand.
-        anchor_.setOrigin(anchor_.getOrigin() + (boxed - want));
+        // Locked, the position is the pivot's, not the anchor's; the unlock
+        // re-anchors where the arm was sent.
+        if (!pivot) {
+            anchor_.setOrigin(anchor_.getOrigin() + (boxed - want));
+        }
         anchor_.setRotation((turn.inverse() * boxed_q).normalized());
         Command c{Command::Act::kPublish, eq, cut, false, event};
         c.target_raw = raw;
@@ -1133,6 +1145,7 @@ private:
     {
         mode_ = Mode::kEngaged;
         anchor_ = last_;
+        pivot_point_.reset();  // a lock or a grab: the pivot from here
         hand0_ = in.grip_xr;
         q0_ = in.grip_q_xr.normalized();
         vetoed_ = false;
@@ -1286,6 +1299,8 @@ private:
     bool elbow_release_required_{false};
     bool nudge_release_required_{false};
     bool left_squeezed_{false};  // the left grip, with the right grip's hysteresis
+    // A held: the point the tool turns about, fixed at the lock or the grab.
+    std::optional<tf2::Vector3> pivot_point_;
     bool y_down_{false};
     bool y_release_required_{false};
     // A: how long it has been held, and whether this press may count; held
