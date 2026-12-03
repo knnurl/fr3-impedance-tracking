@@ -15,7 +15,7 @@ ros2 run fr3_teleop teleop_metrics <bag> --state <state.csv>  # the arm and the 
 
 The arm can stay off, or held. Only the bridge and the page run.
 
-No developer mode (for example, a headset on someone else's account): skip steps 1 and 2 and use the Wi-Fi route in [fr3_teleop/README.md](../fr3_teleop/README.md) (https, a private hotspot, the proximity sensor taped). Step 4 then opens `https://<PC address>:8080`. Expect a Wi-Fi link to show more gaps than USB; on 2026-12-02 over a phone hotspot the worst was 202 ms in 80 s, and two frames came over 250 ms late in the sim session.
+No developer mode (for example, a headset on someone else's account): skip steps 1 and 2 and use the Wi-Fi route in [fr3_teleop/README.md](../fr3_teleop/README.md) (https, a private hotspot, the proximity sensor taped). With the cell launch, pass `xr_host`, `xr_tls_cert` and `xr_tls_key` to `fr3_cell`. Step 4 then opens `https://<PC address>:8080`. Expect a Wi-Fi link to show more gaps than USB; on 2026-12-02 over a phone hotspot the worst was 202 ms in 80 s, and two frames came over 250 ms late in the sim session.
 
 1. Put the Quest in developer mode, plug in the USB cable, and accept "Allow USB debugging" inside the headset. `adb devices` lists it as `device`.
 2. Run `ros2 run fr3_teleop quest_usb.sh --awake`. Expect both port maps listed and "proximity sensor overridden".

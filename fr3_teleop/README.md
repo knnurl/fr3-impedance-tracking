@@ -38,6 +38,9 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=fr3-teleop" \
   -addext "subjectAltName=IP:<PC address>" -keyout key.pem -out cert.pem
 ros2 run fr3_teleop xr_bridge --ros-args -p host:=<PC address> \
   -p tls_cert:=$HOME/.config/fr3_teleop/tls/cert.pem -p tls_key:=$HOME/.config/fr3_teleop/tls/key.pem
+# or the whole cell, which starts the bridge with them:
+fr3_cell xr_host:=<PC address> xr_tls_cert:=$HOME/.config/fr3_teleop/tls/cert.pem \
+  xr_tls_key:=$HOME/.config/fr3_teleop/tls/key.pem
 ```
 
 Open `https://<PC address>:8080` and accept the certificate warning once. With

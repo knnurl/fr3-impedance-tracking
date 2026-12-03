@@ -388,6 +388,29 @@ def test_the_panel_reloads_the_impedance_controller_like_the_launch_file():
     assert os.path.normpath(str(core.IMPEDANCE_PARAMS)) == launch.IMPEDANCE_PARAMS
 
 
+def test_the_launch_hands_the_xr_arguments_to_the_bridge():
+    """xr_host, xr_tls_cert and xr_tls_key reach xr_bridge as host, tls_cert
+    and tls_key, as strings even when empty; the defaults keep it on
+    localhost over plain http, as before the arguments existed."""
+    from launch import LaunchContext
+    from launch.actions import DeclareLaunchArgument
+    from launch_ros.utilities import evaluate_parameters
+    spec = importlib.util.spec_from_file_location('fr3_cell_launch',
+                                                  core.FR3 / 'launch' / 'fr3_cell.launch.py')
+    launch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launch)
+    defaults = {a.name: a.default_value[0].text
+                for a in launch.generate_launch_description().entities
+                if isinstance(a, DeclareLaunchArgument) and a.name.startswith('xr_')}
+    assert defaults == {'xr_host': '127.0.0.1', 'xr_tls_cert': '', 'xr_tls_key': ''}
+    ctx = LaunchContext()
+    ctx.launch_configurations.update({'xr_host': '10.1.2.3', 'xr_tls_cert': '/c.pem',
+                                      'xr_tls_key': ''})
+    # launch_ros keeps a Node's parameters private; this reads them as it would.
+    params = evaluate_parameters(ctx, launch._bridge()._Node__parameters)
+    assert params == ({'host': '10.1.2.3', 'tls_cert': '/c.pem', 'tls_key': ''},)
+
+
 def test_the_nodes_workspace_box_defaults_are_the_panels():
     shipped = _shipped()
     assert shipped['tracking_box_x_m'] == pytest.approx(list(ST.box_x))
