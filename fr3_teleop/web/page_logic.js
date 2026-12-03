@@ -233,6 +233,10 @@
     GRIPPER_EMPTY: [[0.8, 120, 100], [0.3, 40, 0]],        // firm, then faint: it bit on nothing
     GRIPPER_OPENED: [[0.5, 120, 0]],                       // one soft pulse: let go
     GRIPPER_FAILED: [[1.0, 250, 120], [1.0, 250, 120], [1.0, 250, 0]],  // long triple: the Hand failed
+    SPEED_CHANGED: [[0.4, 30, 0]],                         // one short tick per step
+    SPEED_LIMIT: [[0.7, 60, 60], [0.7, 60, 0]],            // two firm taps: no further that way
+    FINE_ON: [[0.3, 30, 50], [0.3, 30, 50], [0.3, 30, 0]], // three light ticks: fine
+    FINE_OFF: [[0.5, 90, 0]],                              // one plain pulse: normal again
   };
 
   // A pattern as pulses at times from now, for setTimeout.
@@ -253,6 +257,7 @@
     ENGAGED: 'live', RELEASED: 'good', FAULT: 'bad', CLAMP_ON: 'warn', CLAMP_OFF: 'live',
     STOPPED: 'idle', ROTATION_LOCKED: 'info', ROTATION_UNLOCKED: 'live', GRIPPER_CLOSED: 'good',
     GRIPPER_EMPTY: 'warn', GRIPPER_OPENED: 'good', GRIPPER_FAILED: 'bad',
+    SPEED_CHANGED: 'info', SPEED_LIMIT: 'warn', FINE_ON: 'info', FINE_OFF: 'live',
   };
   const EVENT_TEXT = {
     STARTED: 'Calibrate: drag about 20 cm along the robot\'s +X',
@@ -271,6 +276,10 @@
     GRIPPER_EMPTY: 'Gripper closed on nothing',
     GRIPPER_OPENED: 'Gripper open',
     GRIPPER_FAILED: 'Gripper failed: see why below',
+    SPEED_CHANGED: 'Speed changed (stick up faster, down slower)',
+    SPEED_LIMIT: 'Speed at its limit',
+    FINE_ON: 'Fine mode: the arm moves half as far (B to leave)',
+    FINE_OFF: 'Normal scale again',
   };
 
   function describeEvent(name, reason) {

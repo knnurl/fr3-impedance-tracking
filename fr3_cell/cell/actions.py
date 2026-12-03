@@ -465,6 +465,9 @@ class Cell:
         tl = n.teleop_status()
         if tl is not None:
             s.teleop, s.teleop_age = dict(tl[0]), tl[1]
+        tk = n.teleop_link()
+        if tk is not None:
+            s.teleop_link, s.teleop_link_age = dict(tk[0]), tk[1]
         s.teleop_node_up = n.teleop_start_cli.service_is_ready()
         s.teleoping = self.teleoping
         s.teleop_enabled = p.teleop_enabled

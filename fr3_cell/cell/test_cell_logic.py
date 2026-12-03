@@ -525,6 +525,51 @@ def holding_for_teleop(**kw):
     return torque(**base)
 
 
+def test_teleop_tiles_show_speed_hand_wrist_and_link():
+    """In TELEOP the marker tiles show teleop_node's speed, Hand and wrist,
+    and the bridge's link, with the speed's place in its range for the slider."""
+    s = holding_for_teleop(
+        teleop={'state': 'engaged', 'level': 0, 'speed_mps': '0.100', 'speed_min_mps': '0.025',
+                'speed_max_mps': '0.150', 'gripper': 'closed', 'width_mm': '42.4',
+                'rotation': 'locked', 'rot_lead_deg': '3.24'},
+        teleop_link={'connected': 'true', 'rate_hz': '90.0', 'rtt_p50_ms': '1.9'},
+        teleop_link_age=0.4)
+    tiles, frac = L.teleop_tiles(s, ST)
+    assert list(tiles) == ['speed', 'hand', 'wrist', 'link']
+    assert tiles['speed'] == ('0.10', 'm/s')
+    assert tiles['hand'] == ('closed 42', 'mm')
+    assert tiles['wrist'] == ('3.2 locked', 'deg')
+    assert tiles['link'] == ('90 · 2', 'Hz · ms')
+    assert frac == pytest.approx(0.6)  # START's 0.10 on 0.025 to 0.15
+
+
+def test_teleop_tiles_say_nothing_they_do_not_know():
+    tiles, frac = L.teleop_tiles(holding_for_teleop(), ST)  # idle: no speed, Hand, wrist, link
+    assert all(txt is None for txt, _ in tiles.values()) and frac is None
+    s = holding_for_teleop(teleop={'speed_mps': '-', 'gripper': 'unknown', 'width_mm': '-'},
+                           teleop_link={'connected': 'true', 'rate_hz': '90.0'},
+                           teleop_link_age=L.TELEOP_LINK_STALE_S + 1)
+    tiles, frac = L.teleop_tiles(s, ST)
+    assert tiles['speed'][0] is None and frac is None
+    assert tiles['hand'] == ('unknown', '')
+    assert tiles['link'][0] is None  # a stale link report is not shown
+    s = dataclasses.replace(s, teleop_link={'connected': 'false'}, teleop_link_age=0.2)
+    assert L.teleop_tiles(s, ST)[0]['link'][0] == 'no page'
+
+
+def test_teleop_speed_slider_stays_inside_its_range():
+    for speed, want in (('0.150', 1.0), ('0.025', 0.0), ('0.500', 1.0), ('0.000', 0.0)):
+        s = holding_for_teleop(teleop={'speed_mps': speed, 'speed_min_mps': '0.025',
+                                       'speed_max_mps': '0.15'})
+        assert L.teleop_tiles(s, ST)[1] == pytest.approx(want), speed
+
+
+def test_teleop_heading_says_fine_while_b_has_it_on():
+    assert L.teleop_heading(holding_for_teleop(teleop={'fine': 'on'})) == 'TELEOP · QUEST · FINE'
+    for fine in ('off', '-', None):
+        assert L.teleop_heading(holding_for_teleop(teleop={'fine': fine})) == 'TELEOP · QUEST'
+
+
 def test_teleop_only_from_hold():
     assert L.enable(holding_for_teleop(), ST)['teleop'].ok
     s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})

@@ -111,6 +111,18 @@ struct Config
     // The trigger drives the gripper, with hysteresis like the grip.
     double trigger_engage{0.7};
     double trigger_release{0.3};
+    // The right stick steps the arm's top speed (the controller's slew), one
+    // step per flick: up faster, down slower. Steps count from START's speed,
+    // and the last one each way stops at the floor or the ceiling.
+    // Hysteresis as the trigger.
+    double speed_start_mps{0.10};
+    double speed_min_mps{0.025};
+    double speed_max_mps{0.15};
+    double speed_step_mps{0.025};
+    double stick_engage{0.7};
+    double stick_release{0.3};
+    // B toggles fine mode: the hand-to-arm scale drops to fine_scale.
+    double fine_scale{0.25};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -390,6 +402,8 @@ struct Input
     uint32_t presses{0};         // grip presses the page has counted; catches one hidden in a gap
     double trigger{0.0};         // the trigger, analog 0 to 1: the gripper
     bool button_a{false};        // A: the rotation lock
+    double stick_y{0.0};         // the stick, -1 pushed away (up) to +1 pulled back: the speed
+    bool button_b{false};        // B: fine mode
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
     double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
@@ -424,7 +438,11 @@ struct Command
         kClampOn,
         kClampOff,
         kRotationLocked,
-        kRotationUnlocked
+        kRotationUnlocked,
+        kSpeedChanged,
+        kSpeedLimit,
+        kFineOn,
+        kFineOff
     };
     // What the Franka Hand should do. The law only decides; the node sends
     // the action. Never on a faulty frame, never while calibrating.
@@ -447,6 +465,9 @@ struct Command
     // released, a fault).
     std::optional<tf2::Transform> target_raw;
     Gripper gripper{Gripper::kNone};
+    // The arm's new top speed, when the stick changed it; the node sets the
+    // controller's slew to it. Not in `reason`, which marks a clamp.
+    std::optional<double> speed_mps;
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -491,7 +512,17 @@ public:
           resets_(space_resets),
           start_rot_(seed.getRotation().normalized()),
           hand_closed_(hand_closed)
-    {}
+    {
+        // Steps from START's speed: whole ones down to the floor, and up to
+        // the ceiling with the last one cut at it.
+        if (cfg_.speed_step_mps > 0.0 && cfg_.speed_min_mps <= cfg_.speed_start_mps &&
+            cfg_.speed_start_mps <= cfg_.speed_max_mps) {
+            speed_down_ = static_cast<int>(std::floor(
+                (cfg_.speed_start_mps - cfg_.speed_min_mps) / cfg_.speed_step_mps + 1e-9));
+            speed_up_ = static_cast<int>(std::ceil(
+                (cfg_.speed_max_mps - cfg_.speed_start_mps) / cfg_.speed_step_mps - 1e-9));
+        }
+    }
 
     Command tick(const Input &in, const tf2::Transform &measured_ee, const Veto &veto = nullptr)
     {
@@ -513,6 +544,13 @@ public:
     double yaw_rad() const { return yaw_; }
     bool rotation_locked() const { return rot_locked_; }
     bool hand_closed() const { return hand_closed_; }
+    // The top speed the stick has chosen: the controller's slew.
+    double speed_mps() const
+    {
+        return std::clamp(cfg_.speed_start_mps + speed_level_ * cfg_.speed_step_mps,
+                          cfg_.speed_min_mps, cfg_.speed_max_mps);
+    }
+    bool fine() const { return fine_; }
     const tf2::Transform &last_published() const { return last_; }
 
 private:
@@ -588,6 +626,26 @@ private:
         if (!in.button_a) {
             a_release_required_ = false;
         }
+        // The stick: past stick_engage up (WebXR's -y) or down is a flick,
+        // and the next one counts once it is back inside stick_release.
+        int stick = stick_dir_;
+        if (in.stick_y <= -cfg_.stick_engage) {
+            stick = 1;
+        } else if (in.stick_y >= cfg_.stick_engage) {
+            stick = -1;
+        } else if (std::abs(in.stick_y) <= cfg_.stick_release) {
+            stick = 0;
+        }
+        const int flick = stick_dir_ == 0 ? stick : 0;
+        stick_dir_ = stick;
+        if (stick == 0) {
+            stick_release_required_ = false;
+        }
+        const bool b_press = in.button_b && !b_down_;
+        b_down_ = in.button_b;
+        if (!in.button_b) {
+            b_release_required_ = false;
+        }
         if (mode_ == Mode::kCalibrateX || mode_ == Mode::kCalibrateY) {
             return calibrate(in, armed, release);
         }
@@ -605,10 +663,37 @@ private:
                 engage(in);  // re-anchor: the next target is the last one, no jump
             }
         }
+        Command::Event speed_event = Command::Event::kNone;
+        std::optional<double> speed;
+        if (flick != 0 && !stick_release_required_) {
+            const int level = std::clamp(speed_level_ + flick, -speed_down_, speed_up_);
+            if (level != speed_level_) {
+                speed_level_ = level;
+                speed = speed_mps();
+                speed_event = Command::Event::kSpeedChanged;
+            } else {
+                speed_event = Command::Event::kSpeedLimit;  // already at that end
+            }
+        }
+        Command::Event fine_event = Command::Event::kNone;
+        if (b_press && !b_release_required_) {
+            fine_ = !fine_;
+            fine_event = fine_ ? Command::Event::kFineOn : Command::Event::kFineOff;
+            if (mode_ == Mode::kEngaged) {
+                engage(in);  // re-anchor: the scale changes from here, no jump
+            }
+        }
         Command c = drive(in, measured_ee, veto, armed, press, squeezed);
         c.gripper = hand;
+        c.speed_mps = speed;
         if (c.event == Command::Event::kNone) {
             c.event = lock_event;
+        }
+        if (c.event == Command::Event::kNone) {
+            c.event = fine_event;
+        }
+        if (c.event == Command::Event::kNone) {
+            c.event = speed_event;
         }
         return c;
     }
@@ -643,7 +728,8 @@ private:
                 }
                 break;
         }
-        const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * cfg_.scale;
+        const double scale = fine_ ? cfg_.fine_scale : cfg_.scale;
+        const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
         // The hand's turn since the press, about the base's axes, scaled.
         tf2::Quaternion turn(0.0, 0.0, 0.0, 1.0);
         if (!rot_locked_) {
@@ -806,6 +892,8 @@ private:
         release_required_ = true;
         trigger_release_required_ = true;
         a_release_required_ = true;
+        stick_release_required_ = true;
+        b_release_required_ = true;
         dragging_ = false;
         vetoed_ = false;
     }
@@ -903,6 +991,17 @@ private:
     bool a_down_{false};
     bool a_release_required_{false};
     bool hand_closed_;
+    // The speed: steps available each way from START's, the one in force
+    // (0 = START's), and the stick's last direction (+1 up, -1 down, 0 at rest).
+    int speed_down_{0};
+    int speed_up_{0};
+    int speed_level_{0};
+    int stick_dir_{0};
+    bool stick_release_required_{false};
+    // Fine mode (B): the half scale, and B's edge state.
+    bool fine_{false};
+    bool b_down_{false};
+    bool b_release_required_{false};
 };
 
 }  // namespace teleop_law

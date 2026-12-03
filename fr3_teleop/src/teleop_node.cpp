@@ -54,6 +54,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -141,6 +142,14 @@ struct Params
     // The trigger and the Franka Hand (M6).
     double trigger_engage{0.7};
     double trigger_release{0.3};
+    // The right stick steps the top speed from slew_mps (START's), between
+    // speed_min_mps and speed_max_mps; B halves the scale to fine_scale.
+    double speed_min_mps{0.025};
+    double speed_max_mps{0.15};
+    double speed_step_mps{0.025};
+    double stick_engage{0.7};
+    double stick_release{0.3};
+    double fine_scale{0.25};
     std::string grasp_action, move_action, gripper_states_topic;
     double grasp_force_n{20.0};
     double grasp_speed_mps{0.05};
@@ -175,6 +184,14 @@ uint8_t feedback_code(Command::Event event)
             return TeleopFeedback::ROTATION_LOCKED;
         case Command::Event::kRotationUnlocked:
             return TeleopFeedback::ROTATION_UNLOCKED;
+        case Command::Event::kSpeedChanged:
+            return TeleopFeedback::SPEED_CHANGED;
+        case Command::Event::kSpeedLimit:
+            return TeleopFeedback::SPEED_LIMIT;
+        case Command::Event::kFineOn:
+            return TeleopFeedback::FINE_ON;
+        case Command::Event::kFineOff:
+            return TeleopFeedback::FINE_OFF;
         case Command::Event::kNone:
             break;
     }
@@ -437,6 +454,12 @@ private:
         get("teleop_friction_nm", p.friction_nm);
         get("teleop_trigger_engage", p.trigger_engage);
         get("teleop_trigger_release", p.trigger_release);
+        get("teleop_speed_min_mps", p.speed_min_mps);
+        get("teleop_speed_max_mps", p.speed_max_mps);
+        get("teleop_fine_scale", p.fine_scale);
+        get("teleop_speed_step_mps", p.speed_step_mps);
+        get("teleop_stick_engage", p.stick_engage);
+        get("teleop_stick_release", p.stick_release);
         get("teleop_grasp_action", p.grasp_action);
         get("teleop_move_action", p.move_action);
         get("teleop_gripper_states_topic", p.gripper_states_topic);
@@ -461,6 +484,9 @@ private:
             {"teleop_buzz_stop_nm", p.buzz_stop_nm},
             {"teleop_setpoint_slew_mps", p.slew_mps},
             {"teleop_setpoint_slew_rps", p.slew_rps},
+            {"teleop_speed_min_mps", p.speed_min_mps},
+            {"teleop_speed_max_mps", p.speed_max_mps},
+            {"teleop_speed_step_mps", p.speed_step_mps},
             {"teleop_damping_ratio_max", p.damping_ratio_max},
             {"teleop_calib_min_m", p.calib_min_m},
             {"teleop_friction_n", p.friction_n},
@@ -539,6 +565,27 @@ private:
               p.trigger_engage < 1.0)) {
             throw std::runtime_error(
                 "teleop_trigger_release and teleop_trigger_engage must satisfy 0 < release < "
+                "engage < 1");
+        }
+        // START's speed lies in the stick's range, and the range in what the
+        // controller accepts.
+        if (!(p.speed_min_mps <= p.slew_mps && p.slew_mps <= p.speed_max_mps &&
+              p.speed_max_mps <= 0.30)) {
+            throw std::runtime_error(
+                "need teleop_speed_min_mps <= teleop_setpoint_slew_mps <= "
+                "teleop_speed_max_mps <= 0.30 (the controller's slew cap)");
+        }
+        if (!(p.speed_max_mps * p.slew_rps / p.slew_mps <= 1.0)) {
+            throw std::runtime_error(
+                "teleop_setpoint_slew_rps scaled to teleop_speed_max_mps must be at most 1.0 rad/s");
+        }
+        // Fine mode only ever slows the mapping down.
+        if (!(p.fine_scale > 0.0 && p.fine_scale <= p.scale)) {
+            throw std::runtime_error("teleop_fine_scale must be in (0, teleop_scale]");
+        }
+        if (!(p.stick_release > 0.0 && p.stick_release < p.stick_engage && p.stick_engage < 1.0)) {
+            throw std::runtime_error(
+                "teleop_stick_release and teleop_stick_engage must satisfy 0 < release < "
                 "engage < 1");
         }
         // The Franka Hand: 70 N continuous force, 80 mm stroke, 0.1 m/s.
@@ -676,6 +723,8 @@ private:
                                        m.grip.orientation.z, m.grip.orientation.w);
         in.trigger = m.trigger;
         in.button_a = m.button_a;
+        in.stick_y = m.thumbstick_y;
+        in.button_b = m.button_b;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
         in.squeeze = m.squeeze;
@@ -922,6 +971,13 @@ private:
         cfg.rot_hold_band_rad = 1.5 * params_.friction_nm / kr_min;
         cfg.trigger_engage = params_.trigger_engage;
         cfg.trigger_release = params_.trigger_release;
+        cfg.speed_start_mps = params_.slew_mps;  // every session starts at START's slew
+        cfg.speed_min_mps = params_.speed_min_mps;
+        cfg.speed_max_mps = params_.speed_max_mps;
+        cfg.fine_scale = params_.fine_scale;
+        cfg.speed_step_mps = params_.speed_step_mps;
+        cfg.stick_engage = params_.stick_engage;
+        cfg.stick_release = params_.stick_release;
         // The first trigger press asks for the other state. A Hand whose
         // width is unknown counts as closed and is opened below, so shut
         // fingers never run into the part; the first press then closes it.
@@ -978,6 +1034,8 @@ private:
             lead_mm_ = 0.0;
             rot_lead_deg_ = 0.0;
             rotation_ = "-";
+            speed_mps_ = NAN;
+            fine_ = "-";
         }
         if (!was_active && !restore_) {
             if (!starting_) {
@@ -1000,6 +1058,7 @@ private:
             set_state("idle", why, level);
             return {true, "teleop stopped"};
         }
+        wait_speed();  // a speed change still in flight lands before the restore, not after
         const auto [ok, reason] = apply_params(*restore_);
         restore_.reset();
         if (!ok) {
@@ -1070,6 +1129,9 @@ private:
             if (c.gripper != Command::Gripper::kNone) {
                 send_hand(c.gripper == Command::Gripper::kClose);
             }
+            if (c.speed_mps) {
+                set_speed(*c.speed_mps);
+            }
             if (c.fault && c.event != Command::Event::kNone) {
                 RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
@@ -1090,7 +1152,16 @@ private:
     // driven again, so a one-tick glitch is still on the panel's banner.
     void report(const Command &c)
     {
-        if (c.event != Command::Event::kNone) {
+        if (c.event == Command::Event::kSpeedChanged || c.event == Command::Event::kSpeedLimit) {
+            char why[64];
+            const double v = session_->speed_mps();
+            std::snprintf(why, sizeof(why), "%s%.2f m/s",
+                          c.event == Command::Event::kSpeedChanged ? "speed "
+                          : v >= params_.speed_max_mps - 1e-9      ? "fastest: "
+                                                                   : "slowest: ",
+                          v);
+            send_feedback(feedback_code(c.event), why);
+        } else if (c.event != Command::Event::kNone) {
             send_feedback(feedback_code(c.event), c.reason);
         }
         const Session::Mode mode = session_->mode();
@@ -1105,10 +1176,48 @@ private:
             std::lock_guard<std::mutex> lock(status_mutex_);
             yaw_deg_ = session_->yaw_rad() * 180.0 / M_PI;
             rotation_ = session_->rotation_locked() ? "locked" : "on";
+            speed_mps_ = session_->speed_mps();
+            fine_ = session_->fine() ? "on" : "off";
         }
         const std::string reason = !fault_.empty() ? fault_ : c.reason;
         set_state(mode_name(mode), reason,
                   fault_.empty() ? DiagnosticStatus::OK : DiagnosticStatus::WARN);
+    }
+
+    // ── the speed ───────────────────────────────────────────────────────
+
+    // The stick's new top speed: the controller's slew, rotation in
+    // proportion. Asynchronous, so the tick never waits on the controller.
+    // Under control_mutex_, from the tick.
+    void set_speed(double mps)
+    {
+        const double rps = params_.slew_rps * mps / params_.slew_mps;
+        auto done = [this, mps](std::shared_future<rcl_interfaces::msg::SetParametersResult> f) {
+            const auto result = f.get();
+            if (!result.successful) {
+                RCLCPP_WARN(get_logger(), "The controller refused the speed %.2f m/s: %s", mps,
+                            result.reason.c_str());
+            }
+        };
+        std::lock_guard<std::mutex> lock(speed_mutex_);
+        speed_future_ =
+            param_client_->set_parameters_atomically({rclcpp::Parameter("setpoint_slew_mps", mps),
+                                                      rclcpp::Parameter("setpoint_slew_rps", rps)},
+                                                     done);
+    }
+
+    // Waits (at most profile_timeout_s) for a speed change in flight.
+    void wait_speed()
+    {
+        std::shared_future<rcl_interfaces::msg::SetParametersResult> pending;
+        {
+            std::lock_guard<std::mutex> lock(speed_mutex_);
+            pending = speed_future_;
+            speed_future_ = {};
+        }
+        if (pending.valid()) {
+            pending.wait_for(std::chrono::duration<double>(params_.profile_timeout_s));
+        }
     }
 
     // ── the Franka Hand ─────────────────────────────────────────────────
@@ -1419,6 +1528,10 @@ private:
         add("buzz_nm", num(buzz, 2));
         add("scale", num(params_.scale, 2));
         add("slew_mps", num(params_.slew_mps, 3));
+        add("speed_mps", std::isfinite(speed_mps_) ? num(speed_mps_, 3) : "-");
+        add("speed_min_mps", num(params_.speed_min_mps, 3));
+        add("speed_max_mps", num(params_.speed_max_mps, 3));
+        add("fine", fine_);
         status_pub_->publish(msg);
     }
 
@@ -1446,6 +1559,8 @@ private:
     rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
     rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
+    std::mutex speed_mutex_;  // guards speed_future_: the tick sets it, STOP waits on it
+    std::shared_future<rcl_interfaces::msg::SetParametersResult> speed_future_;
     rclcpp::Client<ListControllers>::SharedPtr list_client_;
     rclcpp::Service<Trigger>::SharedPtr start_srv_;
     rclcpp::Service<Trigger>::SharedPtr stop_srv_;
@@ -1501,6 +1616,8 @@ private:
     double lead_mm_{0.0};
     double rot_lead_deg_{0.0};
     std::string rotation_{"-"};  // on or locked, from the tick; - outside a session
+    double speed_mps_{NAN};      // the stick's top speed; NaN outside a session
+    std::string fine_{"-"};      // B's fine mode, on or off; - outside a session
 };
 
 int main(int argc, char **argv)

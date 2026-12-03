@@ -128,6 +128,12 @@
     teleop_profile_timeout_s: 2.0       # s per parameter or controller-manager call
     teleop_setpoint_slew_mps: 0.10      # m/s; the arm's top speed in TELEOP. Distance / slew dominates big moves
     teleop_setpoint_slew_rps: 0.5       # rad/s
+    teleop_speed_min_mps: 0.025         # m/s; the right stick steps the top speed between this and
+    teleop_speed_max_mps: 0.15          # m/s this, from teleop_setpoint_slew_mps (every START begins there); at most 0.30
+    teleop_speed_step_mps: 0.025        # m/s per flick of the stick, counted from START's; rotation follows in proportion
+    teleop_stick_engage: 0.7            # stick past this, up or down, is a flick
+    teleop_stick_release: 0.3           # and back inside this before the next one
+    teleop_fine_scale: 0.25             # B toggles fine mode: robot metres per hand metre, at most teleop_scale
     teleop_damping_ratio_max: 0.5       # = track_damping_ratio: the 40 Hz wrist buzz at zeta 1.0
     teleop_calib_min_m: 0.15            # m; a calibration drag this long keeps ~2 mm noise under 1 deg of yaw
     teleop_calib_max_slope: 0.25        # |vertical| / horizontal of a drag, ~14 deg

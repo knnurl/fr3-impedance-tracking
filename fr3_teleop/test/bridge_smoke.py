@@ -268,9 +268,11 @@ def tls_checks(check, bridge_exe, web, page_text, log_dir):
         bridge = subprocess.Popen(cmd + ['-p', f'tls_key:={key}'], stdout=log,
                                   stderr=subprocess.STDOUT)
     try:
+        # The ready line is logged after the ports open; a Ctrl-C before it
+        # would cut it (and leave a traceback), so wait for the line itself.
         for _ in range(100):
-            with socket.socket() as s:
-                if s.connect_ex(('127.0.0.1', ws_port)) == 0:
+            with open(log_path) as f:
+                if 'ready:' in f.read():
                     break
             time.sleep(0.1)
         trust_any = ssl.create_default_context()   # as the operator accepting the warning

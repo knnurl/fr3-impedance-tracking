@@ -115,6 +115,13 @@ def set_text(w, text):
         w.setText(text)
 
 
+# The telemetry section's marker tiles and their units; in TELEOP the same
+# four show speed, hand, wrist and link (logic.teleop_tiles), in that order,
+# with the speed slider in the row after them.
+MARKER_TILES = {'dist': 'mm', 'lateral': 'mm', 'tilt': 'deg', 'in-plane': 'deg'}
+TELE_SLIDER_ROW = ('TELE_SLIDER', 'slider')
+
+
 def draw_shape(p, kind, cx, cy, r, color):
     p.setPen(Qt.NoPen)
     p.setBrush(QColor(color))
@@ -623,16 +630,40 @@ class MainWindow(QMainWindow):
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(1)
         self.tiles = {}
+        self.tile_caps, self.tile_units = {}, {}
         rows = [('MARKER · CAMERA FRAME', None),
                 (('dist', 'mm'), ('lateral', 'mm')), (('tilt', 'deg'), ('in-plane', 'deg')),
+                TELE_SLIDER_ROW,
                 ('ARM · BASE FRAME', None),
                 (('TCP Z', 'mm'), ('lead', 'mm')), (('|F| ext', 'N'), ('Fz ext', 'N'))]
         r = 0
         for row in rows:
+            if row is TELE_SLIDER_ROW:
+                # TELEOP only: the stick's top speed, slowest to fastest. Shown,
+                # not set: the stick is its only writer.
+                self.tele_slider_row = QWidget()
+                sl = QHBoxLayout(self.tele_slider_row)
+                sl.setContentsMargins(0, 2, 0, 4)
+                sl.setSpacing(8)
+                sl.addWidget(lab('SLOW', 'caption'))
+                self.tele_speed = QSlider(Qt.Horizontal)
+                self.tele_speed.setRange(0, 100)
+                self.tele_speed.setFocusPolicy(Qt.NoFocus)
+                self.tele_speed.setAttribute(Qt.WA_TransparentForMouseEvents)
+                self.tele_speed.setToolTip('The arm\'s top speed in TELEOP: flick the right '
+                                           'stick up for faster, down for slower')
+                sl.addWidget(self.tele_speed, 1)
+                sl.addWidget(lab('FAST', 'caption'))
+                self.tele_slider_row.hide()
+                g.addWidget(self.tele_slider_row, r, 0, 1, 2)
+                r += 1
+                continue
             if row[1] is None:
                 head = lab(row[0], 'section')
                 head.setContentsMargins(0, 4 if r else 0, 0, 3)
                 g.addWidget(head, r, 0, 1, 2)
+                if row[0] == 'MARKER · CAMERA FRAME':
+                    self.marker_head = head
                 r += 1
                 continue
             for c, (key, unit) in enumerate(row):
@@ -640,12 +671,15 @@ class MainWindow(QMainWindow):
                 cl = QVBoxLayout(cell)
                 cl.setContentsMargins(0, 0, 0, 2)
                 cl.setSpacing(0)
-                cl.addWidget(lab(key.upper(), 'caption'))
+                cap = lab(key.upper(), 'caption')
+                cl.addWidget(cap)
                 vr = QHBoxLayout()
                 vr.setSpacing(4)
                 val = lab('—', 'value')
                 vr.addWidget(val)
-                vr.addWidget(lab(unit, 'unit'), 0, Qt.AlignBottom)
+                unit_lab = lab(unit, 'unit')
+                vr.addWidget(unit_lab, 0, Qt.AlignBottom)
+                self.tile_caps[key], self.tile_units[key] = cap, unit_lab
                 vr.addStretch(1)
                 cl.addLayout(vr)
                 g.addWidget(cell, r, c)
@@ -1719,12 +1753,29 @@ class MainWindow(QMainWindow):
         self.preset.set_blocked(not e.ok, e.why)
 
     def _render_telemetry(self, s, st, now, m):
-        mk = s.marker
-        vals = {'dist': (mk and mk['dist_mm'], '.1f'), 'lateral': (mk and mk['lat_mm'], '.2f'),
-                'tilt': (mk and mk['tilt_deg'], '.2f'), 'in-plane': (mk and mk['ip_deg'], '+.1f')}
-        for k, (v, f) in vals.items():
-            set_text(self.tiles[k], fmt(v, f))
-            restyle(self.tiles[k], level='off' if v is None else 'normal')
+        tele = logic.teleoping(s, st)
+        set_text(self.marker_head, logic.teleop_heading(s) if tele else 'MARKER · CAMERA FRAME')
+        self.tele_slider_row.setVisible(tele)
+        if tele:
+            tiles, frac = logic.teleop_tiles(s, st)
+            for k, (name, (txt, unit)) in zip(MARKER_TILES, tiles.items()):
+                set_text(self.tile_caps[k], name.upper())
+                set_text(self.tile_units[k], unit)
+                set_text(self.tiles[k], txt if txt is not None else '—')
+                restyle(self.tiles[k], level='off' if txt is None else 'normal')
+            self.tele_speed.setValue(0 if frac is None else round(100 * frac))
+            self.tele_speed.setEnabled(frac is not None)
+        else:
+            mk = s.marker
+            vals = {'dist': (mk and mk['dist_mm'], '.1f'),
+                    'lateral': (mk and mk['lat_mm'], '.2f'),
+                    'tilt': (mk and mk['tilt_deg'], '.2f'),
+                    'in-plane': (mk and mk['ip_deg'], '+.1f')}
+            for k, (v, f) in vals.items():
+                set_text(self.tile_caps[k], k.upper())
+                set_text(self.tile_units[k], MARKER_TILES[k])
+                set_text(self.tiles[k], fmt(v, f))
+                restyle(self.tiles[k], level='off' if v is None else 'normal')
         force = logic.force_n(s)
         lead = logic.lead_mm(s, st)
         arm = {'TCP Z': (s.tcp and s.tcp[2] * 1000, '.1f', None),

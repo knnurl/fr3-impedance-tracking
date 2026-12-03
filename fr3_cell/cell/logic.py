@@ -222,6 +222,8 @@ class Snap:
     teleop: dict = field(default_factory=dict)
     teleop_node_up: bool = False
     teleoping: bool = False             # the GUI believes teleop_node streams
+    teleop_link: dict = field(default_factory=dict)   # xr_bridge's ~/link fields
+    teleop_link_age: float = None
     teleop_enabled: bool = True         # drawer: the operator's TELEOP allowed switch
 
 
@@ -319,6 +321,57 @@ def teleop_fault(s, st):
     if not teleop_live(s, st) or s.teleop.get('level') != 1:
         return None
     return s.teleop.get('reason') or s.teleop.get('message') or 'fault'
+
+
+# xr_bridge reports the link once a second; older than this, it is not news.
+TELEOP_LINK_STALE_S = 2.5
+
+
+def teleop_tiles(s, st):
+    """The telemetry section while TELEOP runs, in place of the marker's:
+    {key: (text or None, unit)} for speed, hand, wrist and link, and where
+    the speed sits in its range (0 slowest, 1 fastest) for the slider, or
+    None when that is unknown. From teleop_node's status and the bridge's link."""
+    t = s.teleop or {}
+
+    def num(d, key):
+        try:
+            v = float(d.get(key, 'nan'))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
+    speed, lo, hi = num(t, 'speed_mps'), num(t, 'speed_min_mps'), num(t, 'speed_max_mps')
+    frac = (min(1.0, max(0.0, (speed - lo) / (hi - lo)))
+            if None not in (speed, lo, hi) and hi > lo else None)
+    hand, width = t.get('gripper'), num(t, 'width_mm')
+    if hand in (None, '', '-'):
+        hand_tile = (None, 'mm')
+    elif width is None:
+        hand_tile = (hand, '')
+    else:
+        hand_tile = (f'{hand} {width:.0f}', 'mm')
+    lead = num(t, 'rot_lead_deg')
+    wrist = (None if lead is None or t.get('rotation') in (None, '-')
+             else f'{lead:.1f} locked' if t.get('rotation') == 'locked' else f'{lead:.1f}')
+    lk = s.teleop_link or {}
+    link = None
+    if s.teleop_link_age is not None and s.teleop_link_age <= TELEOP_LINK_STALE_S:
+        rate, rtt = num(lk, 'rate_hz'), num(lk, 'rtt_p50_ms')
+        if lk.get('connected') != 'true':
+            link = 'no page'
+        elif rate is not None:
+            link = f'{rate:.0f} · {rtt:.0f}' if rtt is not None else f'{rate:.0f}'
+    tiles = {'speed': (None if speed is None else f'{speed:.2f}', 'm/s'),
+             'hand': hand_tile,
+             'wrist': (wrist, 'deg'),
+             'link': (link, 'Hz · ms')}
+    return tiles, frac
+
+
+def teleop_heading(s):
+    """The telemetry section's heading in TELEOP: FINE while B's fine mode is on."""
+    return 'TELEOP · QUEST · FINE' if (s.teleop or {}).get('fine') == 'on' else 'TELEOP · QUEST'
 
 
 def teleop_prompt(s, st):

@@ -64,7 +64,7 @@ from core import (COLLISION_TORQUE_NM, COLLISION_WRENCH, CONTACT_TORQUE_NM,
                   GRIP_SRV, PLACE_SRV, PLACE_AT_SRV, GRIP_STOP_SRV, GRIP_PARAMS_SRV,
                   GRIP_STATUS_TOPIC, VISION_PARAMS_SRV,
                   TELEOP_START_SRV, TELEOP_STOP_SRV, TELEOP_PARAMS_SRV, TELEOP_STATUS_TOPIC,
-                  run_resumable)
+                  TELEOP_LINK_TOPIC, run_resumable)
 
 from state_relay import start_throttle, stop_throttle   # noqa: E402
 
@@ -255,6 +255,8 @@ class CellNodeBase(Node):
         self.teleop_params_cli = self.create_client(SetParametersAtomically,
                                                     TELEOP_PARAMS_SRV)
         self._teleop_status = None  # (fields, monotonic stamp)
+        self._teleop_link = None    # xr_bridge's ~/link, the same way
+        self.create_subscription(DiagnosticStatus, TELEOP_LINK_TOPIC, self._teleop_link_cb, 10)
         self.create_subscription(
             DiagnosticStatus, TELEOP_STATUS_TOPIC, self._teleop_status_cb,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -676,6 +678,17 @@ class CellNodeBase(Node):
         f.update((kv.key, kv.value) for kv in m.values)
         with self._lock:
             self._teleop_status = (f, time.monotonic())
+
+    def _teleop_link_cb(self, m):
+        f = {kv.key: kv.value for kv in m.values}
+        with self._lock:
+            self._teleop_link = (f, time.monotonic())
+
+    def teleop_link(self):
+        """(fields, age_s) of xr_bridge's latest ~/link report, or None."""
+        with self._lock:
+            k = self._teleop_link
+        return None if k is None else (k[0], time.monotonic() - k[1])
 
     def teleop_status(self):
         """(fields, age_s) of teleop_node's latest status, or None."""

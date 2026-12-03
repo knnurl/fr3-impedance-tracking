@@ -111,6 +111,10 @@ TOOL_DOWN = (1.0, 0.0, 0.0, 0.0)             # x, y, z, w: the tool pointing dow
 OPERATOR_SLEW = 0.05                         # what the fake controller starts with
 OPERATOR_ZETA = 1.0                          # above the teleop cap on purpose
 TELEOP_SLEW = PARAMS['teleop_setpoint_slew_mps']
+TELEOP_SLEW_RPS = PARAMS['teleop_setpoint_slew_rps']
+SPEED_STEP = PARAMS['teleop_speed_step_mps']
+SPEED_MAX = PARAMS['teleop_speed_max_mps']
+FINE_SCALE = PARAMS['teleop_fine_scale']
 SCALE = PARAMS['teleop_scale']
 BOX_X = [0.20, 0.55]                         # the panel's box for this run: x max near the arm
 
@@ -423,6 +427,8 @@ class Headset(Node):
         self.q = np.array([0.0, 0.0, 0.0, 1.0])  # the hand's orientation, XR axes
         self.trigger = 0.0
         self.a = False
+        self.b = False
+        self.stick = 0.0                         # -1 up, +1 down, as WebXR
         self.offset = np.zeros(3)                # a tracking shift on top of the hand
         self.squeeze = False
         self.presses = 0
@@ -450,6 +456,8 @@ class Headset(Node):
          m.grip.orientation.w) = map(float, self.q)
         m.trigger = float(self.trigger)
         m.button_a = bool(self.a)
+        m.thumbstick_y = float(self.stick)
+        m.button_b = bool(self.b)
         m.tracked = self.tracked
         m.squeeze = 1.0 if squeeze else 0.0
         m.squeeze_presses = self.presses
@@ -1200,6 +1208,59 @@ def main():
               and quat_angle_deg(eq_q, held) < 0.1,
               f'{quat_angle_deg(eq_q, held):.2f} deg')
 
+        # The speed: one flick of the stick, one step of the controller's slew.
+        def flick(direction):                    # -1 up (faster), +1 down, as WebXR
+            with hs.lock:
+                hs.stick = 0.9 * direction
+            time.sleep(0.15)
+            with hs.lock:
+                hs.stick = 0.0
+            time.sleep(0.15)
+
+        # Fine mode (B): the hand moves the arm by FINE_SCALE, not the scale.
+        def press_b():
+            with hs.lock:
+                hs.b = True
+            time.sleep(0.15)
+            with hs.lock:
+                hs.b = False
+            time.sleep(0.15)
+
+        k = len(op.events)
+        press_b()
+        check('B turns fine mode on', event_after(k, TeleopFeedback.FINE_ON)
+              and wait_for(lambda: op.status.get('fine') == 'on', 1), str(op.status.get('fine')))
+        p0 = cell.target()
+        move([0.0, 0.0, 0.04], 0.3)              # 40 mm of hand, up
+        time.sleep(1.0)
+        rise = cell.target()[2] - p0[2]
+        check(f'fine: 40 mm of hand moves the target {40 * FINE_SCALE:.0f} mm',
+              abs(rise - 0.04 * FINE_SCALE) < 0.003, f'{rise * 1000:.1f} mm')
+        k = len(op.events)
+        press_b()
+        check('B again: the normal scale', event_after(k, TeleopFeedback.FINE_OFF)
+              and wait_for(lambda: op.status.get('fine') == 'off', 1), str(op.status.get('fine')))
+
+        slower = TELEOP_SLEW - SPEED_STEP
+        check("status: the speed starts at START's", op.status.get('speed_mps')
+              == f'{TELEOP_SLEW:.3f}', str(op.status.get('speed_mps')))
+        k = len(op.events)
+        flick(+1)
+        check('the stick down slows the arm a step: the controller slew, rotation in proportion',
+              event_after(k, TeleopFeedback.SPEED_CHANGED)
+              and wait_for(lambda: abs(ctl.slew() - slower) < 1e-9
+                           and abs(ctl.slew_rps() - TELEOP_SLEW_RPS * slower / TELEOP_SLEW)
+                           < 1e-9, 2.0)
+              and wait_for(lambda: op.status.get('speed_mps') == f'{slower:.3f}', 1.0),
+              f'slew {ctl.slew()}, rps {ctl.slew_rps()}, status {op.status.get("speed_mps")}')
+        k = len(op.events)
+        for _ in range(4):
+            flick(-1)
+        check('up past START to the ceiling, then a limit, never faster',
+              event_after(k, TeleopFeedback.SPEED_LIMIT)
+              and abs(ctl.slew() - SPEED_MAX) < 1e-9, f'slew {ctl.slew()}')
+        flick(+1)                                # left slowed: STOP has a change to undo
+
         # A tracking flip mid-turn: one hold, then silence; the wrist stops.
         k = len(op.events)
         with hs.lock:
@@ -1283,6 +1344,8 @@ def main():
               f'width {width * 1000:.0f} mm')
         with hand.lock:
             hand.slow = False
+        check('and puts back the slew the stick changed', abs(ctl.slew() - OPERATOR_SLEW) < 1e-9,
+              f'slew {ctl.slew()}')
 
         # A Hand whose width is unknown at START counts as closed and is
         # opened, so shut fingers never run into a part; the first press closes.
@@ -1313,7 +1376,9 @@ def main():
                   TeleopFeedback.CLAMP_ON, TeleopFeedback.CLAMP_OFF, TeleopFeedback.STOPPED,
                   TeleopFeedback.ROTATION_LOCKED, TeleopFeedback.ROTATION_UNLOCKED,
                   TeleopFeedback.GRIPPER_CLOSED, TeleopFeedback.GRIPPER_EMPTY,
-                  TeleopFeedback.GRIPPER_OPENED, TeleopFeedback.GRIPPER_FAILED}
+                  TeleopFeedback.GRIPPER_OPENED, TeleopFeedback.GRIPPER_FAILED,
+                  TeleopFeedback.SPEED_CHANGED, TeleopFeedback.SPEED_LIMIT,
+                  TeleopFeedback.FINE_ON, TeleopFeedback.FINE_OFF}
         check('feedback reports every kind of event the run produced',
               wanted <= set(op.events), f'missing {sorted(wanted - set(op.events))}')
         log = cell.log_since(0)

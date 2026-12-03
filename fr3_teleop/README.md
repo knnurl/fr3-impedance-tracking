@@ -142,7 +142,14 @@ the handler also takes the extra argument that versions before 10.1 pass.
   the hand's turn since the press, about the base's axes through the TCP,
   scaled by `teleop_rot_scale`. **A** toggles a rotation lock: locked, the
   tool keeps its orientation and only moves. Toggling re-anchors, so nothing
-  jumps.
+  jumps. **B** toggles fine mode, `teleop_fine_scale` (0.25) in place of
+  `teleop_scale`, re-anchoring the same way.
+- **Speed on the right stick.** Each flick up or down steps the controller's
+  slew by `teleop_speed_step_mps` (0.025), counted from START's
+  `teleop_setpoint_slew_mps` (0.10), between `teleop_speed_min_mps` (0.025)
+  and `teleop_speed_max_mps` (0.15); rotation follows in proportion. Every
+  START begins at 0.10 and in normal mode. The node sets the slew without
+  waiting, and STOP waits for a change in flight before it restores the gains.
 - **Holds by itself** on stale, late, resent or hidden input, a tracking
   jump, a lost controller, a recentre or a new XR session (both mean
   calibrate again), a stale robot state, a joint near its stop, or a

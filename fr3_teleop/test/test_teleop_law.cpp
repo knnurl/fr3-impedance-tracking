@@ -72,6 +72,8 @@ struct Feed
     tf2::Quaternion q{0.0, 0.0, 0.0, 1.0};  // the hand's orientation in the XR space
     double trigger{0.0};
     bool a{false};
+    double stick{0.0};  // -1 up, +1 down, as WebXR
+    bool b{false};
     Input last;
 
     void grip(bool on)
@@ -92,6 +94,8 @@ struct Feed
         last.grip_q_xr = q;
         last.trigger = trigger;
         last.button_a = a;
+        last.stick_y = stick;
+        last.button_b = b;
         last.tracked = tracked;
         last.visible = visible;
         last.squeeze = squeeze;
@@ -1596,4 +1600,180 @@ TEST(Gripper, AHandClosedAtStartOpensFirst)
     calibrate(s, f, 0.0);
     f.trigger = 1.0;
     EXPECT_EQ(tick(s, f).gripper, Command::Gripper::kOpen);
+}
+
+// --- the speed, on the stick -------------------------------------------------------
+
+// One flick of the stick, up (-1) or down (+1): past engage, then back to rest.
+Command flick(Session &s, Feed &f, double dir)
+{
+    f.stick = 0.9 * dir;
+    const Command c = tick(s, f);
+    f.stick = 0.0;
+    tick(s, f);
+    return c;
+}
+
+TEST(Speed, StartsAtStartsSpeedAndStepsOncePerFlick)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);
+    EXPECT_DOUBLE_EQ(s.speed_mps(), 0.10);
+    calibrate(s, f, 0.0);
+    f.stick = 0.9;  // down
+    Command c = tick(s, f);
+    EXPECT_EQ(c.event, E::kSpeedChanged);
+    ASSERT_TRUE(c.speed_mps.has_value());
+    EXPECT_NEAR(*c.speed_mps, 0.075, 1e-12);
+    for (double v : {0.9, 0.95, 0.5, 0.31}) {  // held, or not back inside the release band
+        f.stick = v;
+        c = tick(s, f);
+        EXPECT_FALSE(c.speed_mps.has_value()) << v;
+    }
+    f.stick = 0.0;
+    tick(s, f);
+    EXPECT_NEAR(*flick(s, f, +1).speed_mps, 0.05, 1e-12);
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.075, 1e-12);  // up is faster
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.10, 1e-12);   // back on START's, exactly
+}
+
+TEST(Speed, StopsAtTheCeilingAndTheFloorWithALimitEvent)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.125, 1e-12);
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.15, 1e-12);
+    Command c = flick(s, f, -1);
+    EXPECT_EQ(c.event, E::kSpeedLimit);
+    EXPECT_FALSE(c.speed_mps.has_value());
+    EXPECT_NEAR(s.speed_mps(), 0.15, 1e-12);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(flick(s, f, +1).event, E::kSpeedChanged) << i;
+    }
+    EXPECT_NEAR(s.speed_mps(), 0.025, 1e-12);
+    c = flick(s, f, +1);
+    EXPECT_EQ(c.event, E::kSpeedLimit);
+    EXPECT_NEAR(s.speed_mps(), 0.025, 1e-12);
+}
+
+TEST(Speed, AStepThatDoesNotFitStopsAtTheEndsNotPastThem)
+{
+    Config cfg;  // START 0.10, ceiling 0.15, as shipped, with steps that do not fit
+    cfg.speed_min_mps = 0.03;
+    cfg.speed_step_mps = 0.02;
+    Feed f;
+    Session s = start(f, cfg);
+    calibrate(s, f, 0.0);
+    for (double want : {0.12, 0.14, 0.15}) {
+        EXPECT_NEAR(*flick(s, f, -1).speed_mps, want, 1e-12);
+    }
+    EXPECT_EQ(flick(s, f, -1).event, Command::Event::kSpeedLimit);
+    // Down from the ceiling lands back on START's grid, not 0.02 below 0.15.
+    for (double want : {0.14, 0.12, 0.10, 0.08, 0.06, 0.04}) {
+        EXPECT_NEAR(*flick(s, f, +1).speed_mps, want, 1e-12);
+    }
+    // 0.04 - 0.02 is under 0.03: the floor is the last whole step above it.
+    EXPECT_EQ(flick(s, f, +1).event, Command::Event::kSpeedLimit);
+    EXPECT_GE(s.speed_mps(), cfg.speed_min_mps);
+}
+
+TEST(Speed, NothingWhileCalibratingNorFromAStickHeldThroughAFault)
+{
+    Feed f;
+    Session s = start(f);
+    f.stick = 0.9;
+    EXPECT_FALSE(tick(s, f).speed_mps.has_value());
+    calibrate(s, f, 0.0);  // the stick stays down throughout
+    EXPECT_FALSE(tick(s, f).speed_mps.has_value());
+    EXPECT_DOUBLE_EQ(s.speed_mps(), 0.10);
+    f.stick = 0.0;
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);  // engaged
+    f.stick = 0.9;
+    s.tick(f.stall(1.0), kArm);  // stale, the stick going down
+    f.grip(false);
+    EXPECT_FALSE(tick(s, f).speed_mps.has_value());  // fresh again, still down
+    f.stick = 0.0;
+    tick(s, f);
+    EXPECT_TRUE(flick(s, f, +1).speed_mps.has_value());  // a fresh flick counts
+}
+
+TEST(Speed, AFlickWhileDrivingKeepsTheArmFollowing)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.stick = 0.9;
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_TRUE(c.speed_mps.has_value());
+    EXPECT_TRUE(c.reason.empty());  // a speed change is not a clamp
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
+}
+
+// --- fine mode, on B ----------------------------------------------------------------
+
+void press_b(Session &s, Feed &f, Command *c = nullptr)
+{
+    f.b = true;
+    const Command first = tick(s, f);
+    if (c) {
+        *c = first;
+    }
+    f.b = false;
+    tick(s, f);
+}
+
+TEST(FineMode, BHalvesTheScaleWithoutAJumpAndBAgainRestoresIt)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    EXPECT_FALSE(s.fine());
+    Command c;
+    press_b(s, f, &c);
+    EXPECT_EQ(c.event, E::kFineOn);
+    EXPECT_TRUE(s.fine());
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    const tf2::Vector3 before = c.eq.getOrigin();
+    expect_near(before, kArm.getOrigin(), 1e-9);  // toggling moved nothing
+    // 80 mm of hand along +X: 20 mm of arm in fine mode, not 40.
+    c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.0, 0.0)));
+    EXPECT_NEAR(c.eq.getOrigin().x() - before.x(), 0.020, 1e-6);
+    const tf2::Vector3 fine_end = c.eq.getOrigin();
+    press_b(s, f, &c);
+    EXPECT_EQ(c.event, E::kFineOff);
+    expect_near(c.eq.getOrigin(), fine_end, 1e-9);  // and back without a jump
+    c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.0, 0.0)));
+    EXPECT_NEAR(c.eq.getOrigin().x() - fine_end.x(), 0.040, 1e-6);
+}
+
+TEST(FineMode, StartsOffEverySessionAndIgnoresAPressHeldThroughAFault)
+{
+    Feed f;
+    Session s = start(f);
+    f.b = true;
+    tick(s, f);
+    calibrate(s, f, 0.0);  // B held through calibration: nothing
+    EXPECT_FALSE(s.fine());
+    f.b = false;
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);
+    f.b = true;
+    s.tick(f.stall(1.0), kArm);  // stale, B going down
+    f.grip(false);
+    tick(s, f);
+    EXPECT_FALSE(s.fine());
+    f.b = false;
+    tick(s, f);
+    press_b(s, f);
+    EXPECT_TRUE(s.fine());  // a fresh press counts
+    Session next = start(f);
+    EXPECT_FALSE(next.fine());
 }

@@ -70,6 +70,8 @@ FEEDBACK_NAMES = {
     TeleopFeedback.GRIPPER_EMPTY: 'GRIPPER_EMPTY',
     TeleopFeedback.GRIPPER_OPENED: 'GRIPPER_OPENED',
     TeleopFeedback.GRIPPER_FAILED: 'GRIPPER_FAILED',
+    TeleopFeedback.SPEED_CHANGED: 'SPEED_CHANGED', TeleopFeedback.SPEED_LIMIT: 'SPEED_LIMIT',
+    TeleopFeedback.FINE_ON: 'FINE_ON', TeleopFeedback.FINE_OFF: 'FINE_OFF',
 }
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 
