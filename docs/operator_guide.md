@@ -62,6 +62,8 @@ List them all with `ros2 launch fr3_cell fr3_cell.launch.py --show-args`.
 |---|---|---|
 | `mock` | `false` | `true`: the panel against a fake cell, no robot |
 | `teleop` | `true` | `false`: start neither `teleop_node` nor `xr_bridge`; the panel's TELEOP greys out |
+| `xr_host` | `127.0.0.1` | Where `xr_bridge` listens: localhost for a Quest over USB, or this PC's address on a private hotspot for a Quest without developer mode ([fr3_teleop/README.md](../fr3_teleop/README.md)) |
+| `xr_tls_cert`, `xr_tls_key` | empty | The certificate and key for https and wss; both or neither. Needed with any `xr_host` but localhost, because WebXR refuses plain http elsewhere |
 | `start_panel` | `true` | `false`: start the panel yourself |
 | `marker_id` | `0` | ArUco id of the tracked part's marker (`DICT_6X6_250`) |
 | `target_marker_id` | `1` | ArUco id of target B for PLACE AT B; `-1` turns it off |

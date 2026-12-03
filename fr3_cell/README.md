@@ -37,6 +37,7 @@ a panel button is pressed. Main arguments:
 | `params_file` | `config/fr3_params.yaml` | Node parameters |
 | `handeye_xyz`, `handeye_quat` | from `calib/handeye.yaml` | Try a candidate calibration without editing the file |
 | `start_panel` | `true` | Run the panel as part of the launch |
+| `xr_host`, `xr_tls_cert`, `xr_tls_key` | `127.0.0.1`, empty, empty | Where `xr_bridge` listens, and its https certificate and key: a Quest without developer mode connects over a private hotspot ([fr3_teleop/README.md](../fr3_teleop/README.md)) |
 | `view` | `true` | The cell viewer (`cell_view`, read only, `http://localhost:8090`) and the wrist camera's MJPEG stream for it |
 | `zed` | `true` | Stream the stationary ZED 2i to the viewer (`roscam zed_stream`); needs `view:=true` |
 

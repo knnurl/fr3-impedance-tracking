@@ -47,6 +47,7 @@ from launch.actions import (DeclareLaunchArgument, ExecuteProcess, LogInfo,
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 # The fr3_cell package directory: the source checkout under a symlink install
 # (an edit needs no rebuild), else the installed share. The panel's core.py
@@ -155,6 +156,17 @@ def generate_launch_description():
                               description='Quest 2 TELEOP: start fr3_teleop teleop_node (idle '
                                           'until the panel\'s TELEOP) and xr_bridge; false '
                                           'starts neither, and the panel greys TELEOP out'),
+        DeclareLaunchArgument('xr_host', default_value='127.0.0.1',
+                              description='where xr_bridge listens: 127.0.0.1 for a Quest over '
+                                          'USB (quest_usb.sh), or the PC\'s address on a '
+                                          'private hotspot for a Quest without developer mode, '
+                                          'with xr_tls_cert and xr_tls_key'),
+        DeclareLaunchArgument('xr_tls_cert', default_value='',
+                              description='certificate for https and wss (fr3_teleop/README.md); '
+                                          'empty serves plain http, which WebXR accepts only '
+                                          'on localhost'),
+        DeclareLaunchArgument('xr_tls_key', default_value='',
+                              description='the certificate\'s private key'),
         DeclareLaunchArgument('view', default_value='true',
                               description='the cell viewer on http://localhost:8090 (cell_view, '
                                           'read only) and the wrist camera\'s colour stream for '
@@ -385,9 +397,14 @@ def _teleop(params_file):
 
 
 def _bridge():
-    # Serves the page and takes the headset's frames, on localhost only; over
-    # USB, fr3_teleop's quest_usb.sh maps the headset's ports to it.
-    return Node(package='fr3_teleop', executable='xr_bridge', output='screen')
+    # Serves the page and takes the headset's frames: on localhost for a Quest
+    # over USB (fr3_teleop's quest_usb.sh maps its ports), or with https on a
+    # private hotspot for one without developer mode. As strings, so an empty
+    # certificate path stays a string rather than a typeless parameter.
+    return Node(package='fr3_teleop', executable='xr_bridge', output='screen',
+                parameters=[{name: ParameterValue(LaunchConfiguration(arg), value_type=str)
+                             for name, arg in (('host', 'xr_host'), ('tls_cert', 'xr_tls_cert'),
+                                               ('tls_key', 'xr_tls_key'))}])
 
 
 def _mock_cell(context):
