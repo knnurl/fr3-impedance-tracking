@@ -1030,6 +1030,13 @@ class MainWindow(QMainWindow):
         self.teleop_cb.toggled.connect(lambda on: self.b.set_param('teleop_enabled', bool(on)))
         self.b.set_param('teleop_enabled', bool(st.teleop_allowed))
         g.addWidget(self.teleop_cb, 0, 0, 1, 2)
+        self.pivot = self._spin(0.0, 0, 500, 0, None)   # teleop_node's teleop_pivot_m range
+        self.pivot.setToolTip('A held on the right controller turns the tool without moving '
+                              'this point: the TCP pushed this far along the tool\'s z. 0 = the '
+                              'TCP. Changes during TELEOP count from the next grip release.')
+        self.pivot.valueChanged.connect(lambda x: self.b.set_param('teleop_pivot_mm', float(x)))
+        g.addWidget(lab('A-hold pivot  mm', 'caption'), 1, 0)
+        g.addWidget(self.pivot, 1, 1)
 
         g = self._group(v, 'GAINS  (numeric - pending until APPLY)')
         self.gain_edits = {}
@@ -1374,6 +1381,7 @@ class MainWindow(QMainWindow):
                 'pose_jump_mm': self.jump.value(), 'camera': self.cam_cb.isChecked(),
                 'grip_cube_mm': self.grip_cube.value(), 'grip_force_n': self.grip_force.value(),
                 'teleop_enabled': self.teleop_cb.isChecked(),
+                'teleop_pivot_mm': self.pivot.value(),
                 **({'gains': dict(g)} if (g := self.b.session_gains()) else {})}
 
     def _restore_settings(self):
@@ -1421,6 +1429,7 @@ class MainWindow(QMainWindow):
         spin('grip_force_n', self.grip_force, 'GRIP force', ' N')
         spin('marker_loss_ms', self.loss_ms, 'marker loss after', ' ms')
         spin('pose_jump_mm', self.jump, 'pose jump alarm', ' mm')
+        spin('teleop_pivot_mm', self.pivot, 'TELEOP A-hold pivot', ' mm')
         if 'teleop_enabled' in vals:
             on = vals['teleop_enabled']
             if not isinstance(on, bool):

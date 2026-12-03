@@ -570,6 +570,15 @@ def test_teleop_heading_says_fine_while_b_has_it_on():
         assert L.teleop_heading(holding_for_teleop(teleop={'fine': fine})) == 'TELEOP · QUEST'
 
 
+def test_teleop_heading_says_rotate_only_and_the_pivot_while_a_is_held():
+    s = holding_for_teleop(teleop={'fine': 'off', 'position': 'locked', 'pivot_mm': '100'})
+    assert L.teleop_heading(s) == 'TELEOP · QUEST · ROTATE ONLY @ 100 mm'
+    s = holding_for_teleop(teleop={'fine': 'on', 'position': 'locked'})
+    assert L.teleop_heading(s) == 'TELEOP · QUEST · FINE · ROTATE ONLY'
+    s = holding_for_teleop(teleop={'fine': 'off', 'position': 'on', 'pivot_mm': '100'})
+    assert L.teleop_heading(s) == 'TELEOP · QUEST'
+
+
 def test_teleop_only_from_hold():
     assert L.enable(holding_for_teleop(), ST)['teleop'].ok
     s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})

@@ -159,6 +159,10 @@ struct Params
     double nudge_max_mps{0.02};
     double twist_max_rps{0.3};
     double stick_deadband{0.2};
+    // A held: rotation about the pivot, pivot_m along the tool's z from the
+    // TCP. The panel may change pivot_m at any time; it counts from the next grab.
+    double a_hold_s{0.4};
+    double pivot_m{0.0};
     std::string grasp_action, move_action, gripper_states_topic;
     double grasp_force_n{20.0};
     double grasp_speed_mps{0.05};
@@ -172,6 +176,12 @@ struct Params
 // The feedback message's code for a law event; 0 for none.
 // The impedance controller's own cap on setpoint_slew_rps (validate_slew).
 constexpr double kControllerSlewRpsMax = 1.0;
+
+// The pivot for A held: on the tool's z, from the TCP out to half a metre.
+bool pivot_ok(double m)
+{
+    return std::isfinite(m) && m >= 0.0 && m <= 0.5;
+}
 
 uint8_t feedback_code(Command::Event event)
 {
@@ -204,6 +214,10 @@ uint8_t feedback_code(Command::Event event)
             return TeleopFeedback::FINE_ON;
         case Command::Event::kFineOff:
             return TeleopFeedback::FINE_OFF;
+        case Command::Event::kTranslationLocked:
+            return TeleopFeedback::TRANSLATION_LOCKED;
+        case Command::Event::kTranslationUnlocked:
+            return TeleopFeedback::TRANSLATION_UNLOCKED;
         case Command::Event::kNone:
             break;
     }
@@ -359,6 +373,30 @@ public:
         list_client_ = create_client<ListControllers>(
             "/controller_manager/list_controllers", rmw_qos_profile_services_default, param_group_);
 
+        // The pivot may change mid-session (the panel's drawer); anything
+        // else set at run time is read when it is used (the box at START).
+        pivot_m_.store(params_.pivot_m);
+        pivot_cb_ =
+            add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) {
+                rcl_interfaces::msg::SetParametersResult r;
+                r.successful = true;
+                for (const auto &p : ps) {
+                    if (p.get_name() != "teleop_pivot_m") {
+                        continue;
+                    }
+                    const double m = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE
+                                         ? p.as_double()
+                                         : NAN;
+                    if (!pivot_ok(m)) {
+                        r.successful = false;
+                        r.reason = "teleop_pivot_m must be a number in [0, 0.5] m";
+                    } else {
+                        pivot_m_.store(m);
+                    }
+                }
+                return r;
+            });
+
         start_srv_ = create_service<Trigger>(
             "~/start_teleop",
             [this](const std::shared_ptr<Trigger::Request>,
@@ -480,6 +518,8 @@ private:
         get("teleop_nudge_max_mps", p.nudge_max_mps);
         get("teleop_twist_max_rps", p.twist_max_rps);
         get("teleop_stick_deadband", p.stick_deadband);
+        get("teleop_a_hold_s", p.a_hold_s);
+        get("teleop_pivot_m", p.pivot_m);
         get("teleop_speed_step_mps", p.speed_step_mps);
         get("teleop_stick_engage", p.stick_engage);
         get("teleop_stick_release", p.stick_release);
@@ -575,8 +615,8 @@ private:
         if (!(p.rot_scale > 0.0 && p.rot_scale <= 1.0)) {
             throw std::runtime_error("teleop_rot_scale must be in (0, 1]");
         }
-        if (!(p.max_tilt_rad > 0.0 && p.max_tilt_rad <= 1.05)) {
-            throw std::runtime_error("teleop_max_tilt_rad must be in (0, 1.05] (60 deg)");
+        if (!(p.max_tilt_rad > 0.0 && p.max_tilt_rad <= 1.75)) {
+            throw std::runtime_error("teleop_max_tilt_rad must be in (0, 1.75] (100 deg)");
         }
         if (!(p.max_twist_rad > 0.0 && p.max_twist_rad <= M_PI)) {
             throw std::runtime_error("teleop_max_twist_rad must be in (0, pi]");
@@ -614,6 +654,12 @@ private:
         }
         if (!(p.twist_max_rps > 0.0 && p.twist_max_rps <= 0.5)) {
             throw std::runtime_error("teleop_twist_max_rps must be in (0, 0.5] rad/s");
+        }
+        if (!(p.a_hold_s >= 0.15 && p.a_hold_s <= 1.5)) {
+            throw std::runtime_error("teleop_a_hold_s must be in [0.15, 1.5] s");
+        }
+        if (!pivot_ok(p.pivot_m)) {
+            throw std::runtime_error("teleop_pivot_m must be in [0, 0.5] m");
         }
         // Fine mode only ever slows the mapping down.
         if (!(p.fine_scale > 0.0 && p.fine_scale <= p.scale)) {
@@ -765,7 +811,6 @@ private:
         in.left_present = m.left_present;
         in.left_x = m.left_thumbstick_x;
         in.left_y = m.left_thumbstick_y;
-        in.left_button_x = m.left_button_x;
         in.left_button_y = m.left_button_y;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
@@ -1022,6 +1067,8 @@ private:
         cfg.twist_max_rps = params_.twist_max_rps;
         cfg.stick_deadband = params_.stick_deadband;
         cfg.tick_s = params_.period_s;
+        cfg.a_hold_s = params_.a_hold_s;
+        cfg.pivot_m = pivot_m_.load();
         cfg.speed_step_mps = params_.speed_step_mps;
         cfg.stick_engage = params_.stick_engage;
         cfg.stick_release = params_.stick_release;
@@ -1085,6 +1132,7 @@ private:
             speed_mps_ = NAN;
             fine_ = "-";
             position_ = "-";
+            pivot_now_m_ = NAN;
         }
         if (!was_active && !restore_) {
             if (!starting_) {
@@ -1169,6 +1217,7 @@ private:
                 }
                 return no;
             };
+            session_->set_pivot(pivot_m_.load());  // the law applies it with the grip released
             c = session_->tick(latest_input(), *measured, veto);
             if (c.act != Command::Act::kNone) {
                 publish_equilibrium(c.eq);
@@ -1236,6 +1285,7 @@ private:
             speed_mps_ = session_->speed_mps();
             fine_ = session_->fine() ? "on" : "off";
             position_ = session_->position_locked() ? "locked" : "on";
+            pivot_now_m_ = session_->pivot_m();
         }
         const std::string reason = !fault_.empty() ? fault_ : c.reason;
         set_state(mode_name(mode), reason,
@@ -1605,6 +1655,9 @@ private:
         add("fine", fine_);
         add("swivel_rps", num(swivel_rps_, 2));
         add("position", position_);
+        // In force during a session (a new one waits for the grip's release), else as set.
+        add("pivot_mm",
+            num((std::isfinite(pivot_now_m_) ? pivot_now_m_ : pivot_m_.load()) * 1000.0, 0));
         status_pub_->publish(msg);
     }
 
@@ -1634,6 +1687,8 @@ private:
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr swivel_pub_;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr episode_pub_;
+    std::atomic<double> pivot_m_{0.0};  // A held: the pivot, as the panel last set it
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr pivot_cb_;
     std::mutex speed_mutex_;  // guards speed_future_: the tick sets it, STOP waits on it
     std::shared_future<rcl_interfaces::msg::SetParametersResult> speed_future_;
     rclcpp::Client<ListControllers>::SharedPtr list_client_;
@@ -1694,7 +1749,8 @@ private:
     double speed_mps_{NAN};      // the stick's top speed; NaN outside a session
     std::string fine_{"-"};      // B's fine mode, on or off; - outside a session
     double swivel_rps_{0.0};     // the last swivel rate sent to the controller
-    std::string position_{"-"};  // X held: locked (rotation only); on; - outside a session
+    std::string position_{"-"};  // A held: locked (rotation only); on; - outside a session
+    double pivot_now_m_{NAN};    // the pivot the law uses; NaN outside a session
 };
 
 int main(int argc, char **argv)

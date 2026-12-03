@@ -171,7 +171,7 @@ test('every feedback event has a pattern, a tone and a text', () => {
     'FAULT', 'CLAMP_ON', 'CLAMP_OFF', 'STOPPED', 'ROTATION_LOCKED', 'ROTATION_UNLOCKED',
     'GRIPPER_CLOSED', 'GRIPPER_EMPTY', 'GRIPPER_OPENED', 'GRIPPER_FAILED', 'SPEED_CHANGED',
     'SPEED_LIMIT', 'FINE_ON', 'FINE_OFF', 'EPISODE_STARTED', 'EPISODE_STOPPED',
-    'EPISODE_REFUSED'];
+    'EPISODE_REFUSED', 'TRANSLATION_LOCKED', 'TRANSLATION_UNLOCKED'];
   assert.deepStrictEqual(Object.keys(P.HAPTICS).sort(), names.slice().sort());
   for (const n of names) {
     const d = P.describeEvent(n, '');

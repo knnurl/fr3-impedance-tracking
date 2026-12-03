@@ -370,8 +370,16 @@ def teleop_tiles(s, st):
 
 
 def teleop_heading(s):
-    """The telemetry section's heading in TELEOP: FINE while B's fine mode is on."""
-    return 'TELEOP · QUEST · FINE' if (s.teleop or {}).get('fine') == 'on' else 'TELEOP · QUEST'
+    """The telemetry section's heading in TELEOP: FINE while B's fine mode is
+    on, ROTATE ONLY and the pivot in force while A is held."""
+    t = s.teleop or {}
+    parts = ['TELEOP · QUEST']
+    if t.get('fine') == 'on':
+        parts.append('FINE')
+    if t.get('position') == 'locked':
+        pivot = t.get('pivot_mm')
+        parts.append('ROTATE ONLY' if pivot in (None, '', '-') else f'ROTATE ONLY @ {pivot} mm')
+    return ' · '.join(parts)
 
 
 def teleop_prompt(s, st):

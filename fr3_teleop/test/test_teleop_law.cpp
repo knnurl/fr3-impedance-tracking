@@ -78,7 +78,6 @@ struct Feed
     bool left{true};      // a left controller in view
     double left_x{0.0};   // its stick: x the twist, y the height
     double left_y{0.0};
-    bool x{false};  // X held: rotation only
     bool y{false};  // Y: EPISODE
     Input last;
 
@@ -106,7 +105,6 @@ struct Feed
         last.left_present = left;
         last.left_x = left_x;
         last.left_y = left_y;
-        last.left_button_x = x;
         last.left_button_y = y;
         last.tracked = tracked;
         last.visible = visible;
@@ -1421,6 +1419,44 @@ TEST(Orientation, TheBoxAloneAndTheLeadAloneAlwaysHold)
     }
 }
 
+TEST(Orientation, TheBoxHoldsPastAQuarterTurn)
+{
+    // The cell runs 100 deg of tilt and twist: past 90 deg the tool axis points
+    // up from START's, and the box must still pass what is inside and cut the rest.
+    Config cfg;
+    cfg.max_tilt_rad = cfg.max_twist_rad = 100 * kDeg;
+    const tf2::Quaternion start = kArm.getRotation();
+    const tf2::Vector3 n = tf2::quatRotate(start, tf2::Vector3(0, 0, 1));
+    const tf2::Vector3 side = tf2::quatRotate(start, tf2::Vector3(1, 0, 0));
+    auto tilt_of = [&](const tf2::Quaternion &q) {
+        const tf2::Vector3 axis = tf2::quatRotate(q, tf2::Vector3(0, 0, 1));
+        return std::atan2(axis.cross(n).length(), axis.dot(n));
+    };
+    std::string why;
+    for (double twist : {0.0, 95 * kDeg, -95 * kDeg}) {
+        const tf2::Quaternion in =
+            tf2::Quaternion(side, 95 * kDeg) * tf2::Quaternion(n, twist) * start;
+        const tf2::Quaternion boxed = teleop_law::box_rotation(in, start, cfg, &why);
+        EXPECT_EQ(why, "") << twist;
+        EXPECT_NEAR(between(boxed, in), 0.0, 1e-9) << twist;
+    }
+    const tf2::Quaternion over = tf2::Quaternion(side, 120 * kDeg) * start;
+    const tf2::Quaternion boxed = teleop_law::box_rotation(over, start, cfg, &why);
+    EXPECT_NEAR(tilt_of(boxed), 100 * kDeg, 1e-9);
+    EXPECT_NE(why.find("tilt 120 deg cut to 100 deg"), std::string::npos) << why;
+    const tf2::Quaternion spun = tf2::Quaternion(n, 130 * kDeg) * start;
+    teleop_law::box_rotation(spun, start, cfg, &why);
+    EXPECT_NE(why.find("twist 130 deg cut to 100 deg"), std::string::npos) << why;
+    std::mt19937 rng(12);
+    std::normal_distribution<double> g(0.0, 1.0);
+    for (int i = 0; i < 100000; ++i) {
+        const tf2::Quaternion q = tf2::Quaternion(g(rng), g(rng), g(rng), g(rng)).normalized();
+        ASSERT_LE(tilt_of(teleop_law::box_rotation(q, start, cfg, nullptr)),
+                  cfg.max_tilt_rad + 1e-9)
+            << i;
+    }
+}
+
 TEST(Orientation, ANonRotationIsAnInputFault)
 {
     Feed f;
@@ -1442,23 +1478,24 @@ TEST(RotationLock, AKeepsTheOrientationAndAgainLetsItTurnWithoutAJump)
     engaged(s, f);
     tf2::Transform arm = kArm;
     turn(s, f, kXrUp, 10 * kDeg, true, &arm);
-    f.a = true;
+    f.a = true;  // a click: the toggle comes at the release
+    tick(s, f, arm);
+    f.a = false;
     Command c = tick(s, f, arm);
     EXPECT_EQ(c.event, Command::Event::kRotationLocked);
     EXPECT_TRUE(s.rotation_locked());
     const tf2::Quaternion held = c.eq.getRotation();
-    f.a = false;
-    tick(s, f, arm);
     c = turn(s, f, kXrUp, 20 * kDeg, true, &arm);  // turns, and also moves:
     f.hand += xr_from_base(0, {0.02, 0, 0});
     c = tick(s, f, arm);
     EXPECT_NEAR(between(c.eq.getRotation(), held), 0.0, 1e-9);
     EXPECT_GT(c.eq.getOrigin().x(), kArm.getOrigin().x() + 0.005);  // position still follows
     f.a = true;
+    tick(s, f, arm);
+    f.a = false;
     c = tick(s, f, arm);
     EXPECT_EQ(c.event, Command::Event::kRotationUnlocked);
     EXPECT_NEAR(between(c.eq.getRotation(), held), 0.0, 1e-9);  // no jump to the hand's 30 deg
-    f.a = false;
     c = turn(s, f, kXrUp, 5 * kDeg, true, &arm);
     EXPECT_NEAR(between(c.eq.getRotation(), held), 5 * kDeg, 1e-9);
 }
@@ -1474,9 +1511,11 @@ TEST(RotationLock, APressDuringAFaultDoesNotToggleLater)
     EXPECT_NE(tick(s, f).event, Command::Event::kRotationLocked);
     EXPECT_FALSE(s.rotation_locked());
     f.a = false;
+    EXPECT_NE(tick(s, f).event, Command::Event::kRotationLocked);  // its release neither
+    f.a = true;                                                    // a fresh click counts
     tick(s, f);
-    f.a = true;
-    EXPECT_EQ(tick(s, f).event, Command::Event::kRotationLocked);  // a fresh press counts
+    f.a = false;
+    EXPECT_EQ(tick(s, f).event, Command::Event::kRotationLocked);
 }
 
 // --- M6: holds (D4) ------------------------------------------------------------
@@ -1990,13 +2029,26 @@ TEST(Nudge, StaysInTheBox)
 
 // --- X held: rotation only; Y: EPISODE ----------------------------------------------
 
-TEST(PositionLock, XHeldTheHandOnlyTurnsTheTool)
+// Holds A down for `ticks` ticks (10 ms each by default).
+Command hold_a(Session &s, Feed &f, int ticks)
+{
+    f.a = true;
+    Command c;
+    for (int i = 0; i < ticks; ++i) {
+        c = tick(s, f);
+    }
+    return c;
+}
+
+TEST(TranslationLock, AHeldTheHandOnlyTurnsTheToolAboutTheTcp)
 {
     Feed f;
     Session s = start(f);
     engaged(s, f);
-    f.x = true;
-    Command c = tick(s, f);
+    hold_a(s, f, 39);  // under 0.4 s: nothing yet
+    EXPECT_FALSE(s.position_locked());
+    Command c = tick(s, f);  // the 40th tick: 0.4 s
+    EXPECT_EQ(c.event, Command::Event::kTranslationLocked);
     EXPECT_TRUE(s.position_locked());
     const tf2::Vector3 held = c.eq.getOrigin();
     c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.05, 0.04)));
@@ -2004,9 +2056,62 @@ TEST(PositionLock, XHeldTheHandOnlyTurnsTheTool)
     f.q = tf2::Quaternion(tf2::Vector3(0.0, 1.0, 0.0), 0.2) * f.q;  // the hand turns
     c = tick(s, f);
     EXPECT_GT(kArm.getRotation().angleShortestPath(c.eq.getRotation()), 0.1);
-    f.x = false;  // released: translation again, from here, no jump
+    expect_near(c.eq.getOrigin(), held, 1e-9);  // pivot 0: about the TCP
+    f.a = false;  // let go: translation again, from here, and no rotation-lock toggle
     c = tick(s, f);
+    EXPECT_EQ(c.event, Command::Event::kTranslationUnlocked);
     expect_near(c.eq.getOrigin(), held, 1e-9);
+    EXPECT_FALSE(s.position_locked());
+    EXPECT_FALSE(s.rotation_locked());
+}
+
+TEST(TranslationLock, ThePivotStaysPutWhileTheToolTurns)
+{
+    Config cfg;
+    cfg.pivot_m = 0.10;  // 100 mm along the tool's z, past the fingertips
+    Feed f;
+    Session s = start(f, cfg);
+    engaged(s, f);
+    const tf2::Vector3 pivot =
+        kArm.getOrigin() + tf2::quatRotate(kArm.getRotation(), tf2::Vector3(0, 0, 0.10));
+    hold_a(s, f, 45);
+    // The hand turns in steps; the arm follows each target, so the leads allow it.
+    tf2::Transform arm = kArm;
+    Command c;
+    for (int i = 0; i < 10; ++i) {
+        f.q = tf2::Quaternion(tf2::Vector3(1.0, 0.0, 0.0), 0.02) * f.q;
+        c = tick(s, f, arm);
+        arm = c.eq;
+    }
+    EXPECT_GT(kArm.getRotation().angleShortestPath(c.eq.getRotation()), 0.15);
+    const tf2::Vector3 now_pivot =
+        c.eq.getOrigin() + tf2::quatRotate(c.eq.getRotation(), tf2::Vector3(0, 0, 0.10));
+    expect_near(now_pivot, pivot, 1e-6);                              // the pivot did not move
+    EXPECT_GT((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.01);  // the TCP did
+}
+
+TEST(TranslationLock, ANewPivotCountsFromTheNextGrabNeverMidDrive)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    s.set_pivot(0.2);
+    tick(s, f);
+    EXPECT_DOUBLE_EQ(s.pivot_m(), 0.0);  // engaged: not yet
+    f.grip(false);
+    tick(s, f);
+    tick(s, f);
+    EXPECT_DOUBLE_EQ(s.pivot_m(), 0.2);  // released: now
+}
+
+TEST(TranslationLock, AFaultLetsGoOfIt)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    hold_a(s, f, 45);
+    ASSERT_TRUE(s.position_locked());
+    s.tick(f.stall(1.0), kArm);
     EXPECT_FALSE(s.position_locked());
 }
 

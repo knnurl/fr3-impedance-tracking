@@ -481,3 +481,74 @@ def test_the_pose_source_is_refused_while_tracking_or_gripping():
     n.grip_status = lambda: {'state': 'idle', 'holding': 'true'}
     assert not actions.Cell.set_pose_source(cell, 'marker')[0]
     assert set_to == ['marker']                       # nothing sent after the first
+
+
+class _TeleopNode:
+    """teleop_node's parameter service and START, as the panel sees them."""
+
+    def __init__(self, ok=True):
+        self.sent, self.ok = [], ok
+        self.teleop_start_cli = object()
+
+    def set_teleop_params(self, values, timeout_s=5.0):
+        self.sent.append(dict(values))
+        return self.ok, 'applied' if self.ok else 'teleop_pivot_m must be in [0, 0.5] m'
+
+    def call_trigger(self, cli, timeout_s, name):
+        return True, 'calibrating'
+
+    def refresh_now(self):
+        pass
+
+
+def _teleop_cell(node, pivot_mm):
+    c = types.SimpleNamespace(
+        n=node, st=logic.Settings(), params=actions.Params(teleop_pivot_mm=pivot_mm),
+        tracking=False, teleoping=False, logs=[], traces=[], _pivot_sent_mm=None,
+        _pivot_sending=False, _teleop_at=0.0, setpoint=None)
+    c.say, c.trace = c.logs.append, c.traces.append
+    c.blocked = lambda: None
+    c.controller = lambda: 'impedance'
+    c.floating_now = lambda: False
+    c.open_trace = lambda: None
+    for name in ('start_teleop', '_set_teleoping', '_follow_pivot', '_send_pivot'):
+        setattr(c, name, types.MethodType(getattr(actions.Cell, name), c))
+    return c
+
+
+def test_teleop_start_hands_over_the_box_and_the_pivot():
+    node = _TeleopNode()
+    c = _teleop_cell(node, 80.0)
+    ok, _ = c.start_teleop()
+    assert ok and c.teleoping
+    assert node.sent == [{'teleop_box_x_m': list(c.st.box_x), 'teleop_box_y_m': list(c.st.box_y),
+                          'teleop_box_z_max_m': float(c.st.box_z_max), 'teleop_pivot_m': 0.08}]
+    c._follow_pivot()                       # unchanged: nothing more is sent
+    assert len(node.sent) == 1
+
+
+def test_a_pivot_changed_during_teleop_is_sent_once_and_a_refusal_is_said():
+    node = _TeleopNode()
+    c = _teleop_cell(node, 0.0)
+    c.start_teleop()
+    c.params = actions.Params(teleop_pivot_mm=150.0)
+    c._follow_pivot()
+    deadline = time.monotonic() + 2.0
+    while (c._pivot_sending or len(node.sent) < 2) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert node.sent[1:] == [{'teleop_pivot_m': 0.15}]
+    assert 'from the next grip release' in c.logs[-1]
+    c._follow_pivot()
+    time.sleep(0.05)
+    assert len(node.sent) == 2              # sent once
+    node.ok = False
+    c._send_pivot(600.0)
+    assert 'NOT applied' in c.logs[-1] and c._pivot_sent_mm == 600.0   # said, not retried
+
+
+def test_no_pivot_is_sent_outside_teleop():
+    node = _TeleopNode()
+    c = _teleop_cell(node, 50.0)
+    c._follow_pivot()
+    time.sleep(0.05)
+    assert node.sent == []

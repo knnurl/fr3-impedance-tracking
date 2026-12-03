@@ -79,6 +79,7 @@ class Params:
     grip_force_n: float = 20.0        # drawer: the Hand's grasp force
     b_slot: int = 1                   # drawer: PLACE AT B's slot (docs/operator_guide.md)
     teleop_enabled: bool = True       # drawer: TELEOP allowed (kept across launches)
+    teleop_pivot_mm: float = 0.0      # drawer: A held turns the tool about this point on its z
     setpoint_mm: float = float(core.SETPOINT_MM_DEFAULT)
     axis: str = core.AXIS_CHOICES[0]
     over_lead: str = core.OVER_LEAD_DEFAULT
@@ -320,6 +321,8 @@ class Cell:
         self.episode_note = ''
         self._episode_click = threading.Lock()
         self._episode_asks_seen = 0
+        self._pivot_sent_mm = None        # the TELEOP pivot teleop_node was last handed
+        self._pivot_sending = False
         node.on_mode_change = self._on_mode_change
         node.on_sample = self._sample
         self._read_calib_meta()
@@ -473,6 +476,7 @@ class Cell:
         if asks != self._episode_asks_seen:   # Y on the headset: the EPISODE chip's click
             self._episode_asks_seen = asks
             threading.Thread(target=self._episode_from_headset, daemon=True).start()
+        self._follow_pivot()
         s.teleop_node_up = n.teleop_start_cli.service_is_ready()
         s.teleoping = self.teleoping
         s.teleop_enabled = p.teleop_enabled
@@ -1578,12 +1582,15 @@ class Cell:
             return False, 'end TRACK first - TRACK and TELEOP both drive the equilibrium'
         if self.controller() != 'impedance' or self.floating_now() is not False:
             return False, 'TELEOP needs the controller holding - HOLD first'
+        pivot_mm = self.params.teleop_pivot_mm
         box = {'teleop_box_x_m': list(self.st.box_x), 'teleop_box_y_m': list(self.st.box_y),
-               'teleop_box_z_max_m': float(self.st.box_z_max)}
+               'teleop_box_z_max_m': float(self.st.box_z_max),
+               'teleop_pivot_m': pivot_mm / 1000.0}
         ok, msg = self.n.set_teleop_params(box)
         self.trace({'rec': 'teleop_box', 'ok': ok, 'msg': msg, **box})
         if not ok:
-            return False, f'could not hand the box to {core.TELEOP_NODE} ({msg})'
+            return False, f'could not hand the box and pivot to {core.TELEOP_NODE} ({msg})'
+        self._pivot_sent_mm = pivot_mm
         self.open_trace()
         ok, msg = self.n.call_trigger(self.n.teleop_start_cli, core.TELEOP_CALL_TIMEOUT_S,
                                       core.TELEOP_NODE)
@@ -1595,6 +1602,27 @@ class Cell:
         self.say(f'TELEOP: {msg}. Then squeeze the grip to drive, release it to hold. '
                  'STOP NOW or END TELEOP ends it.')
         return True, msg
+
+    def _follow_pivot(self):
+        """GUI thread: a pivot changed in the drawer during TELEOP goes to
+        teleop_node off this thread, one send at a time."""
+        mm = self.params.teleop_pivot_mm
+        if self.teleoping and mm != self._pivot_sent_mm and not self._pivot_sending:
+            self._pivot_sending = True
+            threading.Thread(target=self._send_pivot, args=(mm,), daemon=True).start()
+
+    def _send_pivot(self, mm):
+        """The drawer's pivot changed during TELEOP: hand it to teleop_node,
+        which puts it in force at the next grip release, never mid-drive.
+        Sent once per value; a refusal is said, not retried."""
+        try:
+            ok, msg = self.n.set_teleop_params({'teleop_pivot_m': mm / 1000.0})
+            self.trace({'rec': 'teleop_pivot', 'ok': ok, 'msg': msg, 'pivot_mm': mm})
+            self.say(f'TELEOP pivot {mm:.0f} mm: from the next grip release' if ok
+                     else f'TELEOP pivot {mm:.0f} mm NOT applied ({msg})')
+            self._pivot_sent_mm = mm
+        finally:
+            self._pivot_sending = False
 
     def stop_teleop(self):
         ok, msg = self.n.call_trigger(self.n.teleop_stop_cli, core.TELEOP_CALL_TIMEOUT_S,

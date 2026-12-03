@@ -139,6 +139,8 @@
     teleop_nudge_max_mps: 0.02          # m/s at full left-stick y: the tool's height, grip held or not; at most 0.05
     teleop_twist_max_rps: 0.3           # rad/s at full left-stick x: the tool turns about its own z; at most 0.5
     teleop_stick_deadband: 0.2          # a stick axis inside this does nothing (elbow, nudge, twist)
+    teleop_a_hold_s: 0.4                # A released sooner: a click (the rotation lock); held longer: translation locked
+    teleop_pivot_m: 0.0                 # m; A held turns the tool about this point on its z, from the TCP; the panel sets it; [0, 0.5]
     teleop_damping_ratio_max: 0.5       # = track_damping_ratio: the 40 Hz wrist buzz at zeta 1.0
     teleop_calib_min_m: 0.15            # m; a calibration drag this long keeps ~2 mm noise under 1 deg of yaw
     teleop_calib_max_slope: 0.25        # |vertical| / horizontal of a drag, ~14 deg
@@ -147,8 +149,8 @@
     teleop_calib_rise_max_rad: 1.22     # rad, 70 deg; and at most this much, so its heading still means something
     # M6: orientation. The hand's turn since the grip press turns the tool about the base axes through the TCP.
     teleop_rot_scale: 1.0               # tool angle per hand angle, (0, 1]; precision comes from re-grabbing
-    teleop_max_tilt_rad: 0.785          # rad, 45 deg; the tool axis's tilt from START's, (0, 1.05]
-    teleop_max_twist_rad: 1.571         # rad, 90 deg either way about the tool axis from START's, (0, pi]
+    teleop_max_tilt_rad: 1.745          # rad, 100 deg; the tool axis's tilt from START's, (0, 1.75]
+    teleop_max_twist_rad: 1.745         # rad, 100 deg either way about the tool axis from START's, (0, pi]
     teleop_max_lead_rad: 0.26           # rad, 15 deg; target-to-wrist cap = TRACK's. At most 0.26
     teleop_max_hand_rate_rps: 10.0      # rad/s between frames; a hand turns a few rad/s, a tracking flip faster
     teleop_hand_turn_slack_rad: 0.1     # rad added to that, for tracking noise

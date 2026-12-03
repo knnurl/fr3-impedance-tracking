@@ -51,8 +51,8 @@ bool[] button_pressed
 float32[] axes
 
 # The left controller (xr-standard axes 2, 3; buttons 4, 5): its stick
-# nudges the tool (y the height, x the twist about the tool's z), X held
-# locks the position (rotation only), Y starts or stops an EPISODE.
+# nudges the tool (y the height, x the twist about the tool's z) and Y
+# starts or stops an EPISODE. X is carried but nothing uses it yet.
 # left_present is false, and the rest zero, when the page sees no left
 # controller (or an older page sends none).
 bool left_present

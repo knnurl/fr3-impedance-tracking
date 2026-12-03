@@ -132,7 +132,12 @@ struct Config
     double nudge_max_mps{0.02};
     double twist_max_rps{0.3};
     double stick_deadband{0.2};
-    double tick_s{0.01};  // the node's tick, for integrating the nudges
+    double tick_s{0.01};  // the node's tick, for integrating the nudges and timing A
+    // A: a click (released within a_hold_s) toggles the rotation lock; held
+    // longer it locks translation while held, and the hand turns the tool
+    // about the pivot, pivot_m along the tool's z from the TCP (0 = the TCP).
+    double a_hold_s{0.4};
+    double pivot_m{0.0};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -419,7 +424,6 @@ struct Input
     double left_x{0.0};          // its stick, -1 left to +1 right: the tool's twist
     double left_y{0.0};          // -1 pushed away (up) to +1 pulled back: the tool's height
     bool left_button_y{false};   // Y: EPISODE start / stop
-    bool left_button_x{false};   // X, held: rotation only (the hand turns the tool, never moves it)
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
     double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
@@ -458,7 +462,9 @@ struct Command
         kSpeedChanged,
         kSpeedLimit,
         kFineOn,
-        kFineOff
+        kFineOff,
+        kTranslationLocked,
+        kTranslationUnlocked
     };
     // What the Franka Hand should do. The law only decides; the node sends
     // the action. Never on a faulty frame, never while calibrating.
@@ -534,6 +540,7 @@ public:
           start_rot_(seed.getRotation().normalized()),
           hand_closed_(hand_closed)
     {
+        pivot_m_ = pending_pivot_m_ = cfg_.pivot_m;
         // Steps from START's speed: whole ones down to the floor, and up to
         // the ceiling with the last one cut at it.
         if (cfg_.speed_step_mps > 0.0 && cfg_.speed_min_mps <= cfg_.speed_start_mps &&
@@ -573,6 +580,15 @@ public:
     }
     bool fine() const { return fine_; }
     bool position_locked() const { return pos_locked_; }
+    // The pivot for A held, from the panel at any time; it takes effect once
+    // the grip is released (or now, if it is), never mid-drive.
+    void set_pivot(double m)
+    {
+        if (std::isfinite(m)) {
+            pending_pivot_m_ = m;
+        }
+    }
+    double pivot_m() const { return pivot_m_; }
     const tf2::Transform &last_published() const { return last_; }
 
 private:
@@ -661,11 +677,22 @@ private:
         if (!trig) {
             trigger_release_required_ = false;
         }
-        const bool a_press = in.button_a && !a_down_;
+        // A, timed: a press starts the count; one held through calibration or
+        // a fault never counts.
+        const bool a_released = !in.button_a && a_down_;
+        if (in.button_a && !a_down_) {
+            a_ticks_ = 0;
+            a_valid_ =
+                !a_release_required_ && mode_ != Mode::kCalibrateX && mode_ != Mode::kCalibrateY;
+        }
+        if (in.button_a) {
+            ++a_ticks_;
+        }
         a_down_ = in.button_a;
         if (!in.button_a) {
             a_release_required_ = false;
         }
+        const bool a_long = a_ticks_ * cfg_.tick_s >= cfg_.a_hold_s;
         // The stick: past stick_engage up (WebXR's -y) or down is a flick,
         // and the next one counts once it is back inside stick_release.
         // Only while the push is mostly up or down: sideways is the elbow's.
@@ -701,14 +728,25 @@ private:
             hand = hand_closed_ ? Command::Gripper::kOpen : Command::Gripper::kClose;
             hand_closed_ = !hand_closed_;
         }
+        // A held past a_hold_s: translation locked until it is let go; let go
+        // sooner, a click: the rotation lock toggles. Each re-anchors, no jump.
         Command::Event lock_event = Command::Event::kNone;
-        if (a_press && !a_release_required_) {
+        if (a_valid_ && in.button_a && a_long && !pos_locked_) {
+            pos_locked_ = true;
+            lock_event = Command::Event::kTranslationLocked;
+        } else if (a_released && pos_locked_) {
+            pos_locked_ = false;
+            lock_event = Command::Event::kTranslationUnlocked;
+        } else if (a_released && a_valid_ && !a_long) {
             rot_locked_ = !rot_locked_;
             lock_event =
                 rot_locked_ ? Command::Event::kRotationLocked : Command::Event::kRotationUnlocked;
-            if (mode_ == Mode::kEngaged) {
-                engage(in);  // re-anchor: the next target is the last one, no jump
-            }
+        }
+        if (a_released) {
+            a_valid_ = false;
+        }
+        if (lock_event != Command::Event::kNone && mode_ == Mode::kEngaged) {
+            engage(in);  // re-anchor: the next target is the last one, no jump
         }
         Command::Event speed_event = Command::Event::kNone;
         std::optional<double> speed;
@@ -728,14 +766,6 @@ private:
             fine_event = fine_ ? Command::Event::kFineOn : Command::Event::kFineOff;
             if (mode_ == Mode::kEngaged) {
                 engage(in);  // re-anchor: the scale changes from here, no jump
-            }
-        }
-        // X held: rotation only. Each change re-anchors, so nothing jumps.
-        const bool x_held = in.left_present && in.left_button_x;
-        if (x_held != pos_locked_) {
-            pos_locked_ = x_held;
-            if (mode_ == Mode::kEngaged) {
-                engage(in);
             }
         }
         // The left stick's nudge: in ENGAGED it moves the anchor, so it adds
@@ -887,6 +917,9 @@ private:
                   bool press, bool squeezed)
     {
         Command::Event event = Command::Event::kNone;
+        if (mode_ != Mode::kEngaged) {
+            pivot_m_ = pending_pivot_m_;  // a new pivot counts from the next grab, never mid-drive
+        }
         switch (mode_) {
             case Mode::kCalibrateX:
             case Mode::kCalibrateY:
@@ -913,16 +946,26 @@ private:
                 break;
         }
         const double scale = fine_ ? cfg_.fine_scale : cfg_.scale;
-        const tf2::Vector3 want = pos_locked_
-                                      ? anchor_.getOrigin()  // X held: the hand only turns the tool
-                                      : anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
         // The hand's turn since the press, about the base's axes, scaled.
         tf2::Quaternion turn(0.0, 0.0, 0.0, 1.0);
         if (!rot_locked_) {
             const tf2::Quaternion d_xr = in.grip_q_xr.normalized() * q0_.inverse();
             turn = scale_rotation(rot_q_ * d_xr * rot_q_.inverse(), cfg_.rot_scale);
         }
-        const tf2::Quaternion want_q = (turn * anchor_.getRotation()).normalized();
+        tf2::Quaternion want_q = (turn * anchor_.getRotation()).normalized();
+        tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
+        if (pos_locked_) {
+            // A held: rotation only, about the pivot on the tool's z, pivot_m
+            // from the TCP. The tool moves so the pivot stays where the anchor
+            // put it; the orientation is limited first, so the position agrees.
+            const tf2::Vector3 offset(0.0, 0.0, pivot_m_);
+            const tf2::Vector3 pivot =
+                anchor_.getOrigin() + tf2::quatRotate(anchor_.getRotation(), offset);
+            std::string ignored;
+            want_q = lead_rotation(box_rotation(want_q, start_rot_, cfg_, &ignored),
+                                   measured_ee.getRotation(), cfg_, &ignored);
+            want = pivot - tf2::quatRotate(want_q, offset);
+        }
         std::optional<tf2::Transform> raw;
         if (finite_vec(want) && std::isfinite(want_q.w())) {
             raw = tf2::Transform(want_q, want);
@@ -1089,6 +1132,8 @@ private:
         release_required_ = true;
         trigger_release_required_ = true;
         a_release_required_ = true;
+        a_valid_ = false;
+        pos_locked_ = false;
         stick_release_required_ = true;
         b_release_required_ = true;
         elbow_release_required_ = true;
@@ -1202,13 +1247,18 @@ private:
     bool fine_{false};
     bool b_down_{false};
     bool b_release_required_{false};
-    // The sticks' analog moves and the left buttons: a fault asks for each at
-    // rest first. X held locks the position (rotation only).
+    // The sticks' analog moves and Y: a fault asks for each at rest first.
     bool elbow_release_required_{false};
     bool nudge_release_required_{false};
     bool y_down_{false};
     bool y_release_required_{false};
+    // A: how long it has been held, and whether this press may count; held
+    // past a_hold_s it locks translation (rotation about the pivot).
+    int a_ticks_{0};
+    bool a_valid_{false};
     bool pos_locked_{false};
+    double pivot_m_{0.0};
+    double pending_pivot_m_{0.0};
 };
 
 }  // namespace teleop_law

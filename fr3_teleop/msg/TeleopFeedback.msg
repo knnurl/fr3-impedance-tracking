@@ -28,6 +28,8 @@ uint8 FINE_OFF=20           # B again: the normal scale
 uint8 EPISODE_STARTED=21    # Y: the panel started an EPISODE recording (sent by the panel)
 uint8 EPISODE_STOPPED=22    # Y again: the panel closed the Hand and stopped it
 uint8 EPISODE_REFUSED=23    # the panel could not start or stop it (reason says why)
+uint8 TRANSLATION_LOCKED=24   # A held: the hand only turns the tool, about the pivot
+uint8 TRANSLATION_UNLOCKED=25 # A let go: the hand moves it again
 
 std_msgs/Header header
 uint8 event

@@ -213,3 +213,17 @@ def test_the_grip_drawer_survives_a_restart(app, tmp_path):
     assert w2.grip_force.value() == 30 and b.params['grip_force_n'] == 30.0
     w2.may_close = True
     w2.close()
+
+
+def test_the_teleop_pivot_survives_a_restart(app, tmp_path):
+    p = tmp_path / 'settings.yaml'
+    w = _window(Live(p))
+    w.pivot.setValue(120)
+    w._save_settings()
+    w.may_close = True
+    w.close()
+    b = Live(p)
+    w2 = _window(b)
+    assert w2.pivot.value() == 120 and b.params['teleop_pivot_mm'] == 120.0
+    w2.may_close = True
+    w2.close()

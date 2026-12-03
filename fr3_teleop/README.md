@@ -140,9 +140,13 @@ the handler also takes the extra argument that versions before 10.1 pass.
 - **Clutch.** While the grip is held, the target is the last pose sent plus
   the hand's motion since the press, scaled by `teleop_scale`, and turned by
   the hand's turn since the press, about the base's axes through the TCP,
-  scaled by `teleop_rot_scale`. **A** toggles a rotation lock: locked, the
-  tool keeps its orientation and only moves. Toggling re-anchors, so nothing
-  jumps. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
+  scaled by `teleop_rot_scale`. **A clicked** (released within
+  `teleop_a_hold_s`, 0.4 s) toggles a rotation lock: locked, the tool keeps
+  its orientation and only moves. **A held** past that locks the
+  translation until it is released: the hand only turns the tool, about a
+  pivot `teleop_pivot_m` along the tool's z from the TCP (0 = the TCP; the
+  panel's drawer sets it, live, and a new value counts from the next grip
+  release). Each lock change re-anchors, so nothing jumps. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
   `teleop_scale`, re-anchoring the same way.
 - **The elbow on the right stick's x.** Past `teleop_stick_deadband` (0.2),
   and only while the push is mostly sideways (the y axis is the speed's), it
@@ -153,8 +157,7 @@ the handler also takes the extra argument that versions before 10.1 pass.
 - **The left controller.** Its stick nudges the tool, grip held or not: y the
   height (up to `teleop_nudge_max_mps`, 0.02 m/s), x a twist about the tool's
   own z (up to `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the
-  joint-limit veto; with the grip held it adds to the hand's motion. **X held**
-  locks the position: the hand only turns the tool (A locks the opposite).
+  joint-limit veto; with the grip held it adds to the hand's motion.
   **Y** asks the panel for an EPISODE click on `~/episode_toggle`; the panel
   answers EPISODE_STARTED, EPISODE_STOPPED or EPISODE_REFUSED on `~/feedback`.
 - The sticks and buttons count in READY and ENGAGED only. A stale, late or

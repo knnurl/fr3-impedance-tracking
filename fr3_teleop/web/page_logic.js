@@ -78,7 +78,7 @@
       frame.rtt_ms = s.rttMs;
     }
     // The left controller (xr-standard axes 2, 3; buttons 4 = X, 5 = Y): its
-    // stick nudges the tool, X held turns it only, Y starts or stops an EPISODE.
+    // stick nudges the tool, Y starts or stops an EPISODE; X is sent, unused.
     if (s.left && s.left.axes && s.left.axes.length >= 4) {
       const b = s.left.buttons || [];
       frame.left = {
@@ -250,6 +250,8 @@
     EPISODE_STARTED: [[0.7, 80, 80], [0.7, 80, 0]],        // two firm: recording
     EPISODE_STOPPED: [[0.7, 400, 0]],                      // one long: stopped and saved
     EPISODE_REFUSED: [[1.0, 120, 60], [1.0, 120, 60], [1.0, 120, 0]],  // three hard: not done
+    TRANSLATION_LOCKED: [[0.5, 40, 60], [0.5, 40, 0]],      // two quick ticks: turning only
+    TRANSLATION_UNLOCKED: [[0.5, 40, 0]],                   // one tick: moving again
   };
 
   // A pattern as pulses at times from now, for setTimeout.
@@ -272,6 +274,7 @@
     GRIPPER_EMPTY: 'warn', GRIPPER_OPENED: 'good', GRIPPER_FAILED: 'bad',
     SPEED_CHANGED: 'info', SPEED_LIMIT: 'warn', FINE_ON: 'info', FINE_OFF: 'live',
     EPISODE_STARTED: 'live', EPISODE_STOPPED: 'good', EPISODE_REFUSED: 'bad',
+    TRANSLATION_LOCKED: 'info', TRANSLATION_UNLOCKED: 'live',
   };
   const EVENT_TEXT = {
     STARTED: 'Calibrate: drag about 20 cm along the robot\'s +X',
@@ -297,6 +300,8 @@
     EPISODE_STARTED: 'EPISODE recording (Y to stop)',
     EPISODE_STOPPED: 'EPISODE stopped and saved',
     EPISODE_REFUSED: 'EPISODE not done: see why below',
+    TRANSLATION_LOCKED: 'Turning only, about the pivot (let go of A to move)',
+    TRANSLATION_UNLOCKED: 'Moving again',
   };
 
   function describeEvent(name, reason) {
