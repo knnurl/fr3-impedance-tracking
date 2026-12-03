@@ -645,6 +645,8 @@ private:
                     const Nudge n = nudge(in);
                     if (!engaged && n.active()) {
                         c = nudge_ready(n, measured_ee, veto, bad);
+                    } else if (!engaged && nudged_) {
+                        c = settle_nudge(measured_ee, bad);
                     }
                     c.swivel_rps = elbow(in, false);
                     c.gripper_jog = n.jog;
@@ -790,8 +792,15 @@ private:
                     .normalized());
         }
         Command c = drive(in, measured_ee, veto, armed, press, squeezed);
-        if (c.act == Command::Act::kNone && !c.fault && mode_ == Mode::kReady && n.active()) {
-            c = nudge_ready(n, measured_ee, veto, {});
+        if (c.act == Command::Act::kNone && !c.fault && mode_ == Mode::kReady) {
+            if (n.active()) {
+                c = nudge_ready(n, measured_ee, veto, {});
+            } else if (nudged_) {
+                c = settle_nudge(measured_ee, {});
+            }
+        }
+        if (mode_ != Mode::kReady) {
+            nudged_ = twisted_ = false;  // driving: the hand's motion, not the nudge's
         }
         c.gripper = hand;
         c.gripper_jog = hand == Command::Gripper::kNone ? n.jog : 0.0;  // a trigger press wins
@@ -924,12 +933,38 @@ private:
         return l;
     }
 
+    // READY, the stick back at rest after a nudge: hold where the arm got
+    // to, not where the target had run ahead to. Friction keeps the arm a
+    // spring's stretch behind a moving target; left there, that stretch
+    // played out after the release as overshoot. The twist is taken from the
+    // wrist too when it was twisting; the tilt stays the commanded one.
+    Command settle_nudge(const tf2::Transform &measured_ee, const std::string &fault_why)
+    {
+        tf2::Quaternion q = last_.getRotation();
+        if (twisted_) {
+            tf2::Quaternion d = q.inverse() * measured_ee.getRotation();  // in the tool frame
+            if (d.w() < 0.0) {
+                d = flip(d);
+            }
+            tf2::Quaternion twist(0.0, 0.0, d.z(), d.w());
+            if (twist.length() > 1e-12) {
+                q = (q * twist.normalized()).normalized();
+            }
+        }
+        nudged_ = twisted_ = false;
+        last_ = tf2::Transform(q, measured_ee.getOrigin());
+        const bool fault = !fault_why.empty();
+        return {Command::Act::kHold, last_, fault_why, fault, Command::Event::kNone};
+    }
+
     // READY, the grip released: the left stick moves the held pose itself,
     // through the same limits and the joint-limit veto. `fault_why`, when the
     // right controller is at fault meanwhile, rides along as the fault.
     Command nudge_ready(const Nudge &n, const tf2::Transform &measured_ee, const Veto &veto,
                         const std::string &fault_why)
     {
+        nudged_ = true;
+        twisted_ = twisted_ || n.dtheta != 0.0;
         const tf2::Vector3 want = last_.getOrigin() + back_along_tool(n.dz);
         const tf2::Quaternion want_q =
             (last_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
@@ -1305,6 +1340,8 @@ private:
     bool elbow_release_required_{false};
     bool nudge_release_required_{false};
     bool left_squeezed_{false};  // the left grip, with the right grip's hysteresis
+    bool nudged_{false};         // READY: the left stick moved the held pose; settle at rest
+    bool twisted_{false};        // and twisted it
     // A held: the point the tool turns about, fixed at the lock or the grab.
     std::optional<tf2::Vector3> pivot_point_;
     bool y_down_{false};

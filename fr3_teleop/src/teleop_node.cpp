@@ -171,7 +171,7 @@ struct Params
     double grasp_empty_m{0.003};
     double open_width_m{0.08};
     double open_speed_mps{0.1};
-    double jog_speed_mps{0.05};
+    double jog_step_m{0.01};
     double lock_k_pos{1500.0};
 };
 
@@ -535,7 +535,7 @@ private:
         get("teleop_grasp_empty_m", p.grasp_empty_m);
         get("teleop_open_width_m", p.open_width_m);
         get("teleop_open_speed_mps", p.open_speed_mps);
-        get("teleop_gripper_jog_mps", p.jog_speed_mps);
+        get("teleop_gripper_jog_step_m", p.jog_step_m);
         get("teleop_lock_k_pos", p.lock_k_pos);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
@@ -686,8 +686,8 @@ private:
             throw std::runtime_error(
                 "teleop_grasp_speed_mps and teleop_open_speed_mps must be in (0, 0.1]");
         }
-        if (!(p.jog_speed_mps > 0.0 && p.jog_speed_mps <= 0.1)) {
-            throw std::runtime_error("teleop_gripper_jog_mps must be in (0, 0.1]");
+        if (!(p.jog_step_m > 0.0 && p.jog_step_m <= 0.02)) {
+            throw std::runtime_error("teleop_gripper_jog_step_m must be in (0, 0.02]");
         }
         // The controller's own ceiling for k_pos_tool; 0 leaves the stiffness alone.
         if (!(p.lock_k_pos >= 0.0 && p.lock_k_pos <= 3000.0)) {
@@ -1102,7 +1102,6 @@ private:
         stiff_ = false;
         {
             std::lock_guard<std::mutex> hand_lock(hand_mutex_);
-            jog_target_.reset();
             jog_stalled_ = false;
         }
         last_mode_ = session_->mode();
@@ -1406,34 +1405,32 @@ private:
         send_hand_goal_locked(close, width, speed, jog);
     }
 
-    // The left grip's jog, every tick: the stick moves a target width at up
-    // to teleop_gripper_jog_mps, and the fingers follow in short moves to
-    // it, the next sent when the last has finished. Never a cancel: the
-    // Franka Hand takes over a second to honour one, and the fingers run on
-    // meanwhile. A move that ends short (a part, or the Hand refusing) holds
+    // The left grip's jog, every tick: while the stick is over and no move
+    // is in flight, one short move from where the fingers are, of up to
+    // teleop_gripper_jog_step_m in proportion to the push. Nothing queues:
+    // at rest, only the step in flight finishes. Never a cancel: the Franka
+    // Hand takes over a second to honour one, and the fingers run on
+    // meanwhile. A step that ends short (a part, or the Hand refusing) holds
     // the fingers where they are until the stick has been back at rest.
     void follow_jog(double rate)
     {
-        constexpr double kJogTolM = 0.002;  // closer than this is there
+        constexpr double kJogMinStepM = 0.001;  // a step shorter than this is the end of travel
         std::lock_guard<std::mutex> lock(hand_mutex_);
-        const bool known = std::isfinite(hand_width_) &&
-                           std::chrono::steady_clock::now() - hand_width_arrival_ < 1s;
         if (rate == 0.0) {
             jog_stalled_ = false;
-        } else if (!jog_stalled_ && (jog_target_ || known)) {
-            const double from = jog_target_ ? *jog_target_ : hand_width_;
-            jog_target_ = std::clamp(from + rate * params_.jog_speed_mps * params_.period_s, 0.0,
-                                     params_.open_width_m);
-        }
-        if (!jog_target_ || hand_state_ == "moving" || !known) {
             return;
         }
-        const double width =
-            std::isfinite(hand_feedback_width_) ? hand_feedback_width_ : hand_width_;
-        if (std::abs(*jog_target_ - width) > kJogTolM) {
-            send_hand_goal_locked(false, *jog_target_, params_.open_speed_mps, true);
-        } else if (rate == 0.0) {
-            jog_target_.reset();  // there, and the stick at rest: done
+        const bool known = std::isfinite(hand_width_) &&
+                           std::chrono::steady_clock::now() - hand_width_arrival_ < 1s;
+        if (jog_stalled_ || !known || hand_state_ == "moving") {
+            return;
+        }
+        const double width = hand_jogging_ && std::isfinite(hand_feedback_width_)
+                                 ? hand_feedback_width_
+                                 : hand_width_;
+        const double to = std::clamp(width + rate * params_.jog_step_m, 0.0, params_.open_width_m);
+        if (std::abs(to - width) >= kJogMinStepM) {
+            send_hand_goal_locked(false, to, params_.open_speed_mps, true);
         }
     }
 
@@ -1443,9 +1440,6 @@ private:
         const uint64_t id = ++hand_id_;
         hand_closing_ = close;
         hand_jogging_ = jog;
-        if (!jog) {
-            jog_target_.reset();  // a trigger press: the jog's target is gone
-        }
         hand_feedback_width_ = NAN;
         auto &client = close ? static_cast<rclcpp_action::ClientBase &>(*grasp_client_)
                              : static_cast<rclcpp_action::ClientBase &>(*move_client_);
@@ -1507,7 +1501,6 @@ private:
     void jog_stall_locked(const std::string &why)
     {
         hand_state_ = "jogged";
-        jog_target_.reset();
         jog_stalled_ = true;
         RCLCPP_INFO(get_logger(), "The Hand's jog stopped: %s", why.c_str());
     }
@@ -1826,9 +1819,8 @@ private:
     std::mutex hand_mutex_;
     uint64_t hand_id_{0};
     bool hand_closing_{false};
-    bool hand_jogging_{false};          // the goal in flight is the left grip's jog
-    std::optional<double> jog_target_;  // the width the jog is after, m
-    bool jog_stalled_{false};           // a jog ended short: none until the stick rests
+    bool hand_jogging_{false};  // the goal in flight is the left grip's jog
+    bool jog_stalled_{false};   // a jog ended short: none until the stick rests
     std::function<void()> hand_cancel_;
     double hand_feedback_width_{NAN};
     double hand_width_{NAN};  // from its joint states

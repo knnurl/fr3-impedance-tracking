@@ -1358,20 +1358,28 @@ def main():
         grip(False)                              # the stall dropped the clutch: grab again
         time.sleep(0.2)
 
-        # The left stick, grip released: the height nudge moves the held pose.
+        # The left stick, grip released: the height nudge moves the held pose,
+        # and at rest the target comes back to where the arm got to.
         z0 = cell.target()[2]
         with hs.lock:
             hs.left_y = -1.0                     # pushed away: up
         time.sleep(1.0)
-        with hs.lock:
-            hs.left_y = 0.0
-        time.sleep(0.3)
         rise = cell.target()[2] - z0
         check('the left stick up, grip released: the tool rises at the nudge speed',
               abs(rise - PARAMS['teleop_nudge_max_mps']) < 0.006, f'{rise * 1000:.1f} mm in 1 s')
+        with hs.lock:
+            hs.left_y = 0.0
+        time.sleep(0.3)
+        gap = np.linalg.norm(cell.target() - cell.pos())
+        check('at rest the target is where the arm is: no overshoot after the stick',
+              gap < 0.001 and cell.target()[2] - z0 < rise - 0.002,
+              f'target {gap * 1000:.1f} mm from the arm, '
+              f'{(cell.target()[2] - z0) * 1000:.1f} mm up of {rise * 1000:.1f}')
 
-        # The left grip held, its stick sideways: a target width moves at the
-        # jog speed and the fingers follow in short moves, never cancelled.
+        # The left grip held, its stick sideways: one short step at a time from
+        # where the fingers are, the next when the last is done; never a
+        # cancel, and at rest only the step in flight finishes.
+        step = PARAMS['teleop_gripper_jog_step_m']
         with hand.lock:
             n_goals, cancelled, w0 = len(hand.goals), hand.cancelled, hand.width
         with hs.lock:
@@ -1379,17 +1387,22 @@ def main():
         time.sleep(0.5)
         with hs.lock:
             hs.left_x = 0.0
-        time.sleep(1.0)                          # the last move finishes
+        with hand.lock:
+            at_release = len(hand.goals)
+        time.sleep(1.0)                          # the step in flight finishes
         with hs.lock:
             hs.left_grip = 0.0
         with hand.lock:
             goals, stopped, width = hand.goals[n_goals:], hand.cancelled - cancelled, hand.width
-        want = w0 - 0.5 * PARAMS['teleop_gripper_jog_mps']
-        check('left grip + stick left jogs the Hand closed, to where the stick took it',
+            after = len(hand.goals) - at_release
+        widths = [w0] + [g[1] for g in goals]
+        steps = [a - b for a, b in zip(widths, widths[1:])]
+        check('left grip + stick left steps the Hand closed, nothing queued after the stick',
               len(goals) >= 1 and all(g[0] == 'move' for g in goals) and stopped == 0
-              and abs(width - want) < 0.006,
-              f'{len(goals)} goals, cancelled {stopped}, width {width * 1000:.1f} mm '
-              f'(want ~{want * 1000:.1f})')
+              and all(0.0 < d <= step + 1e-6 for d in steps) and after <= 1  # one in the post
+              and abs(width - widths[-1]) < 1e-6,
+              f'steps {[round(d * 1000, 1) for d in steps]} mm, {after} goals after the '
+              f'release, cancelled {stopped}, width {width * 1000:.1f} mm')
 
         # Y: teleop_node asks the panel for an EPISODE, once per press.
         n_asks = op.episode_asks

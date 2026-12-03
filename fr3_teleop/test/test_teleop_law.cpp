@@ -1960,8 +1960,54 @@ TEST(Nudge, WithTheGripReleasedTheLeftStickMovesTheHeldPoseItself)
     }
     EXPECT_NEAR(p.z() - kArm.getOrigin().z(), 0.010, 1e-9);
     EXPECT_NEAR(p.x(), kArm.getOrigin().x(), 1e-9);
+    // At rest: held where the arm is (here it never moved), then nothing more.
+    const tf2::Transform risen(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0, 0, 0.004));
     f.left_y = 0.0;
-    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // at rest: holds where it went
+    const Command c = tick(s, f, risen);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    expect_near(c.eq.getOrigin(), risen.getOrigin(), 1e-9);
+    EXPECT_EQ(tick(s, f, risen).act, Command::Act::kNone);
+}
+
+TEST(Nudge, AtRestTheTargetComesBackToTheArmNoOvershoot)
+{
+    // On the arm the target ran ahead of a friction-held arm while the stick
+    // was over, and the arm carried on after the release.
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.left_y = -1.0;
+    for (int i = 0; i < 100; ++i) {  // 1 s, 20 mm of target
+        tick(s, f);
+    }
+    // The arm got 12 mm up and a little sideways (friction).
+    const tf2::Transform arm(kArm.getRotation(),
+                             kArm.getOrigin() + tf2::Vector3(0.001, 0.0, 0.012));
+    f.left_y = 0.0;
+    const Command c = tick(s, f, arm);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    expect_near(c.eq.getOrigin(), arm.getOrigin(), 1e-9);
+    EXPECT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), 0.0, 1e-9);  // no twist: kept
+}
+
+TEST(Nudge, AtRestTheTwistComesBackToTheWristsTiltStays)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.left_x = 1.0;
+    for (int i = 0; i < 50; ++i) {  // 0.5 s at 0.3 rad/s: 0.15 rad of target
+        tick(s, f);
+    }
+    // The wrist turned 0.1 rad about the tool's z, and sags 0.02 rad in tilt.
+    const tf2::Quaternion wrist = kArm.getRotation() * tf2::Quaternion(tf2::Vector3(0, 0, 1), 0.1) *
+                                  tf2::Quaternion(tf2::Vector3(1, 0, 0), 0.02);
+    f.left_x = 0.0;
+    const Command c = tick(s, f, tf2::Transform(wrist, kArm.getOrigin()));
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    const tf2::Quaternion d = kArm.getRotation().inverse() * c.eq.getRotation();
+    EXPECT_NEAR(d.getAngle(), 0.1, 1e-3);               // the wrist's twist
+    EXPECT_NEAR(std::abs(d.getAxis().z()), 1.0, 1e-6);  // and only a twist: the tilt kept
 }
 
 TEST(Nudge, UpAndDownTravelAlongTheToolsZNotTheBases)
@@ -2025,6 +2071,7 @@ TEST(Nudge, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
     Session s = start(f);
     f.left_y = -1.0;
     EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // calibrating: nothing moves
+    f.left_y = 0.0;  // at rest through the calibration: no nudge before the stall
     calibrate(s, f, 0.0);
     f.left_y = -1.0;
     s.tick(f.stall(1.0), kArm);

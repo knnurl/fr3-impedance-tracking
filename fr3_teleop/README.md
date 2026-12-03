@@ -162,12 +162,16 @@ the handler also takes the extra argument that versions before 10.1 pass.
   backs it away from the fingertips), x a twist about that z (up to
   `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the joint-limit
   veto; with the right grip held it adds to the hand's motion. With the
-  **left grip** held, x jogs the Franka Hand instead: it moves a target
-  width (right opens) at up to `teleop_gripper_jog_mps` (0.05 m/s), and the
-  fingers follow in short moves to it, the next when the last has finished.
-  Never a cancel: the Hand takes over a second to honour one. A move that
-  ends short (a part) holds the fingers until the stick has rested. A jog is
-  a move, not a grasp; the trigger's next press grasps.
+  **left grip** held, x jogs the Franka Hand instead: one short move at a
+  time from where the fingers are (right opens), up to
+  `teleop_gripper_jog_step_m` (10 mm) in proportion to the push, the next
+  when the last has finished. Nothing queues: at rest only the step in
+  flight finishes. Never a cancel: the Hand takes over a second to honour
+  one. A move that ends short (a part) holds the fingers until the stick
+  has rested. A jog is a move, not a grasp; the trigger's next press grasps.
+  With the right grip released, when the left stick comes back to rest the
+  held pose is set where the arm got to (and the wrist's twist), so the
+  spring's stretch behind a moving target does not play out as overshoot.
   **Y** asks the panel for an EPISODE click on `~/episode_toggle`; the panel
   answers EPISODE_STARTED, EPISODE_STOPPED or EPISODE_REFUSED on `~/feedback`.
 - A lost right controller buzzes it only while driving or calibrating; in

@@ -170,7 +170,7 @@
     teleop_grasp_empty_m: 0.003         # m; a grasp that ends under this closed on nothing
     teleop_open_width_m: 0.08           # m, fully open
     teleop_open_speed_mps: 0.1          # m/s, as grip_node's move
-    teleop_gripper_jog_mps: 0.05        # m/s at full stick; the left grip held, its stick's x moves a target width (right opens) and the fingers follow in short moves, (0, 0.1]
+    teleop_gripper_jog_step_m: 0.01     # m at full stick; the left grip held, its stick's x moves the fingers in steps (right opens), the next when the last is done, in proportion to the push; (0, 0.02]
     teleop_lock_k_pos: 1500.0           # N/m; while A is held (rotation only) each k_pos_tool axis is at least this (= track_k_pos_tool), the operator's back at the unlock; 0 = off; [0, 3000]
 
     # --- GRIP (cell/grip_node.py) ------------------------------------------
