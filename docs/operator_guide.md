@@ -206,8 +206,8 @@ Things to know:
   hold **A** for rotation only: the hand turns the tool and never moves the
   pivot, which sits on the tool's axis the drawer's *A-hold pivot* (mm)
   ahead of the TCP, 0 for the TCP itself. A new pivot counts from the next
-  grip release. The tool turns up to 100 deg from where START found it, in
-  tilt and in twist. The **trigger**
+  grip release. The tool's turn is not boxed: it turns until a joint nears
+  its limit, where the arm holds and the right controller buzzes. The **trigger**
   closes the gripper on whatever is between the fingers, and the next press
   opens it; STOP NOW never opens it. Flick the **right stick** up for a
   faster arm and down for a slower one (0.025 to 0.30 m/s, 0.10 at every

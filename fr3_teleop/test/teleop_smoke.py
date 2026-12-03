@@ -1198,23 +1198,28 @@ def main():
               8.0 < cell.max_rot_lead <= 15.0 + 0.6,
               f'max {cell.max_rot_lead:.2f} deg')
 
-        # The twist box: 70 deg so far, 40 more asks for 110; the box holds the
-        # cell's teleop_max_twist_rad, which must be under that.
+        # The twist box: 70 deg so far, 40 more asks for 110. Under the cell's
+        # teleop_max_twist_rad the box holds the tool there; at pi (no box,
+        # the cell's value since 2026-12-03) the whole 110 goes through.
         twist_max = math.degrees(PARAMS['teleop_max_twist_rad'])
+        boxed_at = min(110.0, twist_max)
         k = len(op.events)
         turn(up, 40.0, 0.4)
         time.sleep(2.0)
         _, eq_q = cell.wrist()
         boxed = quat_angle_deg(eq_q, TOOL_DOWN)
-        check(f'the twist box holds the tool at {twist_max:.0f} deg from START',
-              twist_max < 105.0 and abs(boxed - twist_max) < 0.5
-              and TeleopFeedback.CLAMP_ON in op.events[k:],
-              f'{boxed:.2f} deg')
+        if twist_max < 110.0:
+            check(f'the twist box holds the tool at {twist_max:.0f} deg from START',
+                  abs(boxed - twist_max) < 0.5 and TeleopFeedback.CLAMP_ON in op.events[k:],
+                  f'{boxed:.2f} deg')
+        else:
+            check(f'no twist box ({twist_max:.0f} deg): the tool turns the whole 110 deg',
+                  abs(boxed - 110.0) < 0.5, f'{boxed:.2f} deg')
         turn(up, -10.0, 0.2)
         time.sleep(1.0)
         _, eq_q = cell.wrist()
-        check('turning back off it moves at once',
-              abs(quat_angle_deg(eq_q, TOOL_DOWN) - (twist_max - 10.0)) < 0.5,
+        check('turning back moves at once',
+              abs(quat_angle_deg(eq_q, TOOL_DOWN) - (boxed_at - 10.0)) < 0.5,
               f'{quat_angle_deg(eq_q, TOOL_DOWN):.2f} deg')
 
         # The rotation lock (A).

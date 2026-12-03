@@ -149,8 +149,10 @@
     teleop_calib_rise_max_rad: 1.22     # rad, 70 deg; and at most this much, so its heading still means something
     # M6: orientation. The hand's turn since the grip press turns the tool about the base axes through the TCP.
     teleop_rot_scale: 1.0               # tool angle per hand angle, (0, 1]; precision comes from re-grabbing
-    teleop_max_tilt_rad: 1.745          # rad, 100 deg; the tool axis's tilt from START's, (0, 1.75]
-    teleop_max_twist_rad: 1.745         # rad, 100 deg either way about the tool axis from START's, (0, pi]
+    # The orientation box around START's: pi (exactly) for both is off, as no turn is larger. The joint
+    # limits and the lead cap still bound the tool.
+    teleop_max_tilt_rad: 3.141592653589793   # rad; the tool axis's tilt from START's, (0, pi]
+    teleop_max_twist_rad: 3.141592653589793  # rad; either way about the tool axis from START's, (0, pi]
     teleop_max_lead_rad: 0.26           # rad, 15 deg; target-to-wrist cap = TRACK's. At most 0.26
     teleop_max_hand_rate_rps: 10.0      # rad/s between frames; a hand turns a few rad/s, a tracking flip faster
     teleop_hand_turn_slack_rad: 0.1     # rad added to that, for tracking noise

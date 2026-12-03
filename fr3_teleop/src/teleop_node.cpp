@@ -619,8 +619,9 @@ private:
         if (!(p.rot_scale > 0.0 && p.rot_scale <= 1.0)) {
             throw std::runtime_error("teleop_rot_scale must be in (0, 1]");
         }
-        if (!(p.max_tilt_rad > 0.0 && p.max_tilt_rad <= 1.75)) {
-            throw std::runtime_error("teleop_max_tilt_rad must be in (0, 1.75] (100 deg)");
+        // pi is no box: neither angle can be larger.
+        if (!(p.max_tilt_rad > 0.0 && p.max_tilt_rad <= M_PI)) {
+            throw std::runtime_error("teleop_max_tilt_rad must be in (0, pi]");
         }
         if (!(p.max_twist_rad > 0.0 && p.max_twist_rad <= M_PI)) {
             throw std::runtime_error("teleop_max_twist_rad must be in (0, pi]");

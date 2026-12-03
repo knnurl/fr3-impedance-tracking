@@ -202,8 +202,9 @@ the handler also takes the extra argument that versions before 10.1 pass.
   moves the arm at once. What the lead cap cuts is kept, so the arm catches
   up with a fast hand. The orientation is the same: cut to the tilt and
   twist box around START's orientation (`teleop_max_tilt_rad`,
-  `teleop_max_twist_rad`; dropped from the mapping), then to 15 deg from the
-  wrist (`teleop_max_lead_rad`; kept).
+  `teleop_max_twist_rad`; dropped from the mapping; the cell sets both to pi,
+  which is no box), then to 15 deg from the wrist (`teleop_max_lead_rad`;
+  kept). The joint-limit guard is what stops a large turn.
 - **Stops by itself** and restores the gains on buzz, when the controller
   leaves ACTIVE, and on shutdown. If TRACK or a grip sequence starts during
   a session (from the command line; the panel prevents it), it stops at
