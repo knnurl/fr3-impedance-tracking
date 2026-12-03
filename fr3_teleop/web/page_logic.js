@@ -77,6 +77,10 @@
     if (s.rttMs !== null && s.rttMs !== undefined) {
       frame.rtt_ms = s.rttMs;
     }
+    // The left controller's stick (xr-standard axes 2, 3): the elbow.
+    if (s.leftAxes && s.leftAxes.length >= 4) {
+      frame.left = [clamp(Number(s.leftAxes[2]), -1, 1), clamp(Number(s.leftAxes[3]), -1, 1)];
+    }
     return frame;
   }
 
@@ -235,8 +239,8 @@
     GRIPPER_FAILED: [[1.0, 250, 120], [1.0, 250, 120], [1.0, 250, 0]],  // long triple: the Hand failed
     SPEED_CHANGED: [[0.4, 30, 0]],                         // one short tick per step
     SPEED_LIMIT: [[0.7, 60, 60], [0.7, 60, 0]],            // two firm taps: no further that way
-    FINE_ON: [[0.3, 30, 50], [0.3, 30, 50], [0.3, 30, 0]], // three light ticks: fine
-    FINE_OFF: [[0.5, 90, 0]],                              // one plain pulse: normal again
+    FINE_ON: [[0.8, 250, 100], [0.8, 50, 0]],              // long, then short: fine
+    FINE_OFF: [[0.6, 50, 0]],                              // one short: normal again
   };
 
   // A pattern as pulses at times from now, for setTimeout.
@@ -278,7 +282,7 @@
     GRIPPER_FAILED: 'Gripper failed: see why below',
     SPEED_CHANGED: 'Speed changed (stick up faster, down slower)',
     SPEED_LIMIT: 'Speed at its limit',
-    FINE_ON: 'Fine mode: the arm moves half as far (B to leave)',
+    FINE_ON: 'Fine mode: the arm moves a quarter as far (B to leave)',
     FINE_OFF: 'Normal scale again',
   };
 

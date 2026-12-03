@@ -150,3 +150,14 @@ def test_a_new_connection_is_not_a_gap_or_a_loss():
     s.frame(5.0, 1)                     # a reloaded page restarts its counter
     r = s.report(5.0)
     assert r['gaps_over_50ms'] == 0 and r['lost'] == 0
+
+
+def test_the_left_stick_is_optional_and_checked():
+    out = parse_frame(frame())
+    assert out['left_present'] is False and out['left_thumbstick_x'] == 0.0
+    out = parse_frame(frame(left=[0.5, -0.25]))
+    assert out['left_present'] is True
+    assert (out['left_thumbstick_x'], out['left_thumbstick_y']) == (0.5, -0.25)
+    for bad in ([1.5, 0.0], [0.0], 'x', [float('nan'), 0.0]):
+        with pytest.raises(FrameError):
+            parse_frame(frame(left=bad))

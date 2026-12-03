@@ -205,9 +205,11 @@ Things to know:
   **A** locks the tool's orientation and A again unlocks it. The **trigger**
   closes the gripper on whatever is between the fingers, and the next press
   opens it; STOP NOW never opens it. Flick the **right stick** up for a
-  faster arm and down for a slower one (0.025 to 0.15 m/s, 0.10 at every
-  START), and press **B** for fine mode, where the arm moves half as far per
-  hand movement. In TELEOP the panel's marker section shows the speed with a
+  faster arm and down for a slower one (0.025 to 0.30 m/s, 0.10 at every
+  START), and press **B** for fine mode, where the arm moves a quarter as far per
+  hand movement. Push the **left stick** left or right to swing the elbow
+  with the tool held still, to clear an obstacle or a joint limit. In TELEOP
+  the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on. The controller vibrates at each step. While TELEOP runs, the gains, the speed
   slider and every other motion button are locked. A fault (stale, late or

@@ -19,6 +19,7 @@
 // (test/test_impedance_detail.cpp).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -305,6 +306,112 @@ inline Eigen::Matrix<double, 7, 1> joint_wall_torque(const Eigen::Matrix<double,
         }
     }
     return tau;
+}
+
+// --- The elbow on request: swivel the posture along the arm's self-motion ---
+//
+// Seven joints, a six-DOF task: with the tool held, one joint direction is
+// left over, the elbow swinging round the shoulder-to-wrist line. The posture
+// term pulls the arm toward q_nullspace; moving q_nullspace along that
+// direction swings the elbow while the Cartesian spring keeps the tool.
+
+// Below this ratio of the smallest to the largest singular value the task
+// Jacobian has lost rank, the leftover motion is more than one direction, and
+// none is chosen.
+inline constexpr double kSelfMotionMinSigma = 0.02;
+
+// The unit null vector of the 6x7 Jacobian: the joint direction that moves
+// no part of the tool's pose. Signed to agree with `prev` so it cannot flip
+// between cycles, or, with no prev (zero), to turn joint 3 positive, the
+// elbow's main joint in that motion. Zero near a singularity. Fixed-size
+// Eigen: no allocation, so the RT loop may call it.
+inline Eigen::Matrix<double, 7, 1> self_motion_direction(const Eigen::Matrix<double, 6, 7> &j,
+                                                         const Eigen::Matrix<double, 7, 1> &prev)
+{
+    using Vec7 = Eigen::Matrix<double, 7, 1>;
+    if (!j.allFinite()) {
+        return Vec7::Zero();
+    }
+    const Eigen::JacobiSVD<Eigen::Matrix<double, 6, 7>> svd(j, Eigen::ComputeFullV);
+    const Eigen::Matrix<double, 6, 1> &s = svd.singularValues();  // descending
+    if (!(s(5) > kSelfMotionMinSigma * s(0))) {
+        return Vec7::Zero();
+    }
+    Vec7 n = svd.matrixV().col(6).normalized();
+    const double ref = prev.squaredNorm() > 0.5 ? n.dot(prev) : n(2);
+    return ref < 0.0 ? Vec7(-n) : n;
+}
+
+struct Swivel
+{
+    double max_rps{0.3};        // the fastest the posture may move along n
+    double margin_rad{0.2};     // no joint of the posture closer than this to a limit
+    double lead_max_rad{0.15};  // the posture no further than this from the arm's joints
+};
+
+// One cycle of swivel: q0 moved by rate*dt along n (rate clamped to
+// max_rps). The step is refused, and q0 returned, if it would take a joint
+// deeper into the margin from its limit (a step back out is allowed), or the
+// posture further than lead_max_rad from the arm's own joints q, so a stuck
+// elbow never winds the posture spring up.
+inline Eigen::Matrix<double, 7, 1> swivel_posture(const Eigen::Matrix<double, 7, 1> &q0,
+                                                  const Eigen::Matrix<double, 7, 1> &q,
+                                                  const Eigen::Matrix<double, 7, 1> &n, double rate,
+                                                  double dt, const std::array<double, 7> &lower,
+                                                  const std::array<double, 7> &upper,
+                                                  const Swivel &sw)
+{
+    const double r = std::clamp(rate, -sw.max_rps, sw.max_rps);
+    if (!std::isfinite(r) || !std::isfinite(dt) || r == 0.0 || dt <= 0.0 || !n.allFinite() ||
+        n.isZero()) {
+        return q0;
+    }
+    const Eigen::Matrix<double, 7, 1> next = q0 + n * (r * dt);
+    for (int i = 0; i < 7; ++i) {
+        const bool deeper_low = next(i) < lower[i] + sw.margin_rad && next(i) < q0(i);
+        const bool deeper_high = next(i) > upper[i] - sw.margin_rad && next(i) > q0(i);
+        if (deeper_low || deeper_high) {
+            return q0;
+        }
+    }
+    if ((next - q).norm() > sw.lead_max_rad && (next - q).norm() > (q0 - q).norm()) {
+        return q0;
+    }
+    return next;
+}
+
+struct SwivelLimits
+{
+    static constexpr double maxRpsMax = 0.5;
+    static constexpr double marginMax = 0.5;
+    static constexpr double leadMax = 0.3;
+    static constexpr double timeoutMax = 0.5;
+    static constexpr double settleMax = 5.0;
+};
+
+// Empty if the swivel parameters are acceptable, otherwise why not.
+inline std::string validate_swivel(const Swivel &sw, double stiffness, double timeout_s,
+                                   double settle_s)
+{
+    if (!(sw.max_rps > 0.0 && sw.max_rps <= SwivelLimits::maxRpsMax)) {
+        return "swivel_max_rps must be in (0, 0.5] rad/s";
+    }
+    if (!(sw.margin_rad >= 0.0 && sw.margin_rad <= SwivelLimits::marginMax)) {
+        return "swivel_margin_rad must be in [0, 0.5]";
+    }
+    if (!(sw.lead_max_rad > 0.0 && sw.lead_max_rad <= SwivelLimits::leadMax)) {
+        return "swivel_lead_max_rad must be in (0, 0.3]";
+    }
+    if (!finite_in(stiffness, 0.0, GainLimits::nullspaceMax)) {
+        return "swivel_stiffness must be within the nullspace_stiffness range";
+    }
+    if (!(timeout_s > 0.0 && timeout_s <= SwivelLimits::timeoutMax)) {
+        return "swivel_timeout_s must be in (0, 0.5]";
+    }
+    if (!(settle_s >= 0.0 && settle_s <= SwivelLimits::settleMax)) {
+        return "swivel_settle_s must be in [0, 5]";
+    }
+    return {};
 }
 
 }  // namespace detail

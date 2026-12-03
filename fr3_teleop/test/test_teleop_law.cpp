@@ -74,6 +74,8 @@ struct Feed
     bool a{false};
     double stick{0.0};  // -1 up, +1 down, as WebXR
     bool b{false};
+    bool left{true};     // a left controller in view
+    double left_x{0.0};  // its stick
     Input last;
 
     void grip(bool on)
@@ -96,6 +98,8 @@ struct Feed
         last.button_a = a;
         last.stick_y = stick;
         last.button_b = b;
+        last.left_present = left;
+        last.left_x = left_x;
         last.tracked = tracked;
         last.visible = visible;
         last.squeeze = squeeze;
@@ -1644,13 +1648,14 @@ TEST(Speed, StopsAtTheCeilingAndTheFloorWithALimitEvent)
     Feed f;
     Session s = start(f);
     calibrate(s, f, 0.0);
-    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.125, 1e-12);
-    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.15, 1e-12);
+    for (int i = 1; i <= 8; ++i) {  // 0.10 to the 0.30 ceiling, 0.025 at a time
+        EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.10 + 0.025 * i, 1e-12) << i;
+    }
     Command c = flick(s, f, -1);
     EXPECT_EQ(c.event, E::kSpeedLimit);
     EXPECT_FALSE(c.speed_mps.has_value());
-    EXPECT_NEAR(s.speed_mps(), 0.15, 1e-12);
-    for (int i = 0; i < 5; ++i) {
+    EXPECT_NEAR(s.speed_mps(), 0.30, 1e-12);
+    for (int i = 0; i < 11; ++i) {
         EXPECT_EQ(flick(s, f, +1).event, E::kSpeedChanged) << i;
     }
     EXPECT_NEAR(s.speed_mps(), 0.025, 1e-12);
@@ -1661,7 +1666,8 @@ TEST(Speed, StopsAtTheCeilingAndTheFloorWithALimitEvent)
 
 TEST(Speed, AStepThatDoesNotFitStopsAtTheEndsNotPastThem)
 {
-    Config cfg;  // START 0.10, ceiling 0.15, as shipped, with steps that do not fit
+    Config cfg;  // START 0.10, ceiling 0.15, with steps that do not fit
+    cfg.speed_max_mps = 0.15;
     cfg.speed_min_mps = 0.03;
     cfg.speed_step_mps = 0.02;
     Feed f;
@@ -1742,9 +1748,9 @@ TEST(FineMode, BHalvesTheScaleWithoutAJumpAndBAgainRestoresIt)
     EXPECT_EQ(c.act, Command::Act::kPublish);
     const tf2::Vector3 before = c.eq.getOrigin();
     expect_near(before, kArm.getOrigin(), 1e-9);  // toggling moved nothing
-    // 80 mm of hand along +X: 20 mm of arm in fine mode, not 40.
+    // 80 mm of hand along +X: 10 mm of arm in fine mode (a quarter), not 40.
     c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.0, 0.0)));
-    EXPECT_NEAR(c.eq.getOrigin().x() - before.x(), 0.020, 1e-6);
+    EXPECT_NEAR(c.eq.getOrigin().x() - before.x(), 0.010, 1e-6);
     const tf2::Vector3 fine_end = c.eq.getOrigin();
     press_b(s, f, &c);
     EXPECT_EQ(c.event, E::kFineOff);
@@ -1776,4 +1782,58 @@ TEST(FineMode, StartsOffEverySessionAndIgnoresAPressHeldThroughAFault)
     EXPECT_TRUE(s.fine());  // a fresh press counts
     Session next = start(f);
     EXPECT_FALSE(next.fine());
+}
+
+// --- the elbow, on the left stick ---------------------------------------------------
+
+TEST(Swivel, TheLeftStickMapsPastTheDeadbandToARate)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    for (const auto &[x, want] : std::vector<std::pair<double, double>>{
+             {0.0, 0.0}, {0.2, 0.0}, {-0.15, 0.0}, {0.6, 0.15}, {1.0, 0.3}, {-1.0, -0.3}}) {
+        f.left_x = x;
+        EXPECT_NEAR(tick(s, f).swivel_rps, want, 1e-12) << x;
+    }
+}
+
+TEST(Swivel, InReadyAndEngagedButNotWhileCalibrating)
+{
+    Feed f;
+    Session s = start(f);
+    f.left_x = 1.0;
+    EXPECT_EQ(tick(s, f).swivel_rps, 0.0);
+    calibrate(s, f, 0.0);  // READY, the stick still over
+    EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
+    f.grip(true);
+    const Command c = tick(s, f);  // ENGAGED: the hand drives, the elbow still swings
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_NEAR(c.swivel_rps, 0.3, 1e-12);
+}
+
+TEST(Swivel, NothingOnAFaultNorFromAStickHeldThroughOne)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.left_x = 1.0;
+    EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
+    EXPECT_EQ(s.tick(f.stall(1.0), kArm).swivel_rps, 0.0);  // stale input
+    f.grip(false);
+    EXPECT_EQ(tick(s, f).swivel_rps, 0.0);  // fresh again, the stick still over
+    f.left_x = 0.0;
+    tick(s, f);
+    f.left_x = 1.0;
+    EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);  // back at rest first, then it counts
+}
+
+TEST(Swivel, NoLeftControllerNoRate)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.left = false;
+    f.left_x = 1.0;  // a stale value from a controller no longer there
+    EXPECT_EQ(tick(s, f).swivel_rps, 0.0);
 }

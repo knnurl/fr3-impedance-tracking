@@ -171,6 +171,18 @@ def parse_frame(text):
     out['thumbstick_x'] = axis(AXIS_THUMBSTICK_X)
     out['thumbstick_y'] = axis(AXIS_THUMBSTICK_Y)
 
+    # The left controller's stick, [x, y], for the elbow; absent or null when
+    # the page sees no left controller.
+    left = frame.get('left')
+    if left is None:
+        out['left_present'], out['left_thumbstick_x'], out['left_thumbstick_y'] = False, 0.0, 0.0
+    else:
+        stick = _vector(left, 2, '"left"')
+        if any(not -1.0 <= v <= 1.0 for v in stick):
+            raise FrameError('"left" axes must be in [-1, 1]')
+        out['left_present'] = True
+        out['left_thumbstick_x'], out['left_thumbstick_y'] = stick
+
     rtt = frame.get('rtt_ms')
     out['rtt_ms'] = None if rtt is None else _number(rtt, '"rtt_ms"')
     if out['rtt_ms'] is not None and out['rtt_ms'] < 0.0:

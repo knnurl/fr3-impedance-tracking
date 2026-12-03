@@ -142,12 +142,19 @@ the handler also takes the extra argument that versions before 10.1 pass.
   the hand's turn since the press, about the base's axes through the TCP,
   scaled by `teleop_rot_scale`. **A** toggles a rotation lock: locked, the
   tool keeps its orientation and only moves. Toggling re-anchors, so nothing
-  jumps. **B** toggles fine mode, `teleop_fine_scale` (0.25) in place of
+  jumps. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
   `teleop_scale`, re-anchoring the same way.
+- **The elbow on the left stick.** Past `teleop_swivel_deadband` (0.2), the
+  left stick's x is a swivel rate up to `teleop_swivel_max_rps` (0.3 rad/s,
+  right positive), sent to the controller's `~/swivel_rate` every tick, zero
+  included: the elbow swings round the shoulder-to-wrist line with the tool
+  held ([docs/controller.md](../docs/controller.md)). In READY and ENGAGED
+  only; zero on any fault, and after one until the stick has been at rest.
 - **Speed on the right stick.** Each flick up or down steps the controller's
   slew by `teleop_speed_step_mps` (0.025), counted from START's
   `teleop_setpoint_slew_mps` (0.10), between `teleop_speed_min_mps` (0.025)
-  and `teleop_speed_max_mps` (0.15); rotation follows in proportion. Every
+  and `teleop_speed_max_mps` (0.30, the controller's cap); rotation follows in
+  proportion up to the controller's 1.0 rad/s. Every
   START begins at 0.10 and in normal mode. The node sets the slew without
   waiting, and STOP waits for a change in flight before it restores the gains.
 - **Holds by itself** on stale, late, resent or hidden input, a tracking

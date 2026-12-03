@@ -49,6 +49,16 @@ cartesian_impedance_stroke_controller:
     k_rot_tool: [10.0, 10.0, 20.0]      # Nm/rad, each 0-300 (yaw stiffer: keying)
     damping_ratio: 1.0                  # 0.1-2.0; D = 2*zeta*sqrt(K), per axis
     nullspace_stiffness: 5.0            # Nm/rad, 0-50, toward the activation posture
+    # The elbow on request: a std_msgs/Float64 rate on ~/swivel_rate (rad/s,
+    # fresh within swivel_timeout_s) moves the posture along the arm's
+    # self-motion, so the elbow swings and the tool stays. teleop_node sends it
+    # from the left stick.
+    swivel_max_rps: 0.3                 # rad/s, (0, 0.5]
+    swivel_margin_rad: 0.2              # no posture joint closer than this to a limit, [0, 0.5]
+    swivel_lead_max_rad: 0.15           # the posture at most this far from the arm's joints, (0, 0.3]
+    swivel_stiffness: 25.0              # Nm/rad while swivelling and swivel_settle_s after; within nullspace_stiffness's 0-50
+    swivel_timeout_s: 0.1               # s; an older rate counts as zero
+    swivel_settle_s: 0.5                # s
 
     # Equilibrium slew limits: topic jumps become
     # bounded ramps. Also caps the effective stroke speed. Live, so tracking

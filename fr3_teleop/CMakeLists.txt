@@ -57,7 +57,7 @@ target_include_directories(teleop_node PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_compile_features(teleop_node PUBLIC cxx_std_17)
 ament_target_dependencies(teleop_node
-  rclcpp rclcpp_action geometry_msgs diagnostic_msgs sensor_msgs std_srvs
+  rclcpp rclcpp_action geometry_msgs diagnostic_msgs sensor_msgs std_msgs std_srvs
   controller_manager_msgs lifecycle_msgs franka_msgs tf2 tf2_geometry_msgs fr3_tracking)
 target_link_libraries(teleop_node "${cpp_typesupport_target}")
 

@@ -375,3 +375,125 @@ TEST(JointWall, ValidationRefusesWhatCouldNotBeAWall)
     w.brake_d[0] = -1.0;
     EXPECT_NE(validate_wall(w), "");
 }
+
+// --- The elbow on request (swivel) --------------------------------------------------
+
+namespace {
+using fr3_mating_controllers::detail::self_motion_direction;
+using fr3_mating_controllers::detail::Swivel;
+using fr3_mating_controllers::detail::swivel_posture;
+using fr3_mating_controllers::detail::validate_swivel;
+using Vec7 = Eigen::Matrix<double, 7, 1>;
+using Jac = Eigen::Matrix<double, 6, 7>;
+
+// A full-rank 6x7 Jacobian, fixed so the tests repeat.
+Jac some_jacobian()
+{
+    Jac j;
+    j << 0.0, 0.3, 0.0, -0.2, 0.0, 0.1, 0.0,  //
+        0.4, 0.0, 0.35, 0.0, 0.2, 0.0, 0.0,   //
+        0.0, -0.4, 0.0, 0.45, 0.0, 0.1, 0.0,  //
+        0.0, 0.0, 0.5, 0.0, -0.7, 0.0, 0.3,   //
+        0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0,   //
+        1.0, 0.0, 0.8, 0.0, 0.7, 0.0, -1.0;
+    return j;
+}
+
+constexpr std::array<double, 7> kLo{-2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159};
+constexpr std::array<double, 7> kHi{2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159};
+
+Vec7 home()
+{
+    Vec7 q;
+    q << 0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785;
+    return q;
+}
+}  // namespace
+
+TEST(Swivel, TheDirectionMovesNoPartOfTheToolAndIsAUnitVector)
+{
+    const Jac j = some_jacobian();
+    const Vec7 n = self_motion_direction(j, Vec7::Zero());
+    EXPECT_NEAR(n.norm(), 1.0, 1e-12);
+    EXPECT_LT((j * n).norm(), 1e-9);
+    EXPECT_GE(n(2), 0.0);  // with no previous direction, joint 3 turns positive
+}
+
+TEST(Swivel, TheDirectionKeepsItsSignFromCycleToCycle)
+{
+    const Jac j = some_jacobian();
+    const Vec7 n = self_motion_direction(j, Vec7::Zero());
+    EXPECT_GT(self_motion_direction(j, n).dot(n), 0.99);
+    EXPECT_GT(self_motion_direction(j, -n).dot(-n), 0.99);  // follows prev, not joint 3
+}
+
+TEST(Swivel, NoDirectionAtASingularityOrFromBadNumbers)
+{
+    Jac j = some_jacobian();
+    j.row(5) = j.row(4);  // rank 5: the leftover motion is two directions
+    EXPECT_TRUE(self_motion_direction(j, Vec7::Zero()).isZero());
+    j = some_jacobian();
+    j(0, 0) = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(self_motion_direction(j, Vec7::Zero()).isZero());
+}
+
+TEST(Swivel, ThePostureMovesRateTimesDtAlongTheDirectionAndTheRateIsCapped)
+{
+    const Vec7 q = home();
+    const Vec7 n = self_motion_direction(some_jacobian(), Vec7::Zero());
+    Swivel sw;
+    EXPECT_LT((swivel_posture(q, q, n, 0.2, 0.001, kLo, kHi, sw) - (q + n * 0.0002)).norm(), 1e-12);
+    EXPECT_LT((swivel_posture(q, q, n, 5.0, 0.001, kLo, kHi, sw) - (q + n * 0.0003)).norm(),
+              1e-12);  // capped at max_rps 0.3
+    EXPECT_LT((swivel_posture(q, q, n, -5.0, 0.001, kLo, kHi, sw) - (q - n * 0.0003)).norm(),
+              1e-12);
+}
+
+TEST(Swivel, NothingFromAZeroOrBadRateOrNoDirection)
+{
+    const Vec7 q = home();
+    const Vec7 n = self_motion_direction(some_jacobian(), Vec7::Zero());
+    Swivel sw;
+    EXPECT_EQ(swivel_posture(q, q, n, 0.0, 0.001, kLo, kHi, sw), q);
+    EXPECT_EQ(swivel_posture(q, q, n, std::nan(""), 0.001, kLo, kHi, sw), q);
+    EXPECT_EQ(swivel_posture(q, q, Vec7::Zero(), 0.2, 0.001, kLo, kHi, sw), q);
+}
+
+TEST(Swivel, NeverDeeperIntoAJointsMarginButAlwaysBackOut)
+{
+    Vec7 n = Vec7::Zero();
+    n(3) = 1.0;  // a direction that drives joint 4 toward its upper limit
+    Swivel sw;
+    Vec7 q0 = home();
+    q0(3) = kHi[3] - sw.margin_rad + 1e-4;                                // just outside the margin
+    EXPECT_EQ(swivel_posture(q0, q0, n, 0.3, 0.001, kLo, kHi, sw), q0);   // in would be deeper
+    EXPECT_NE(swivel_posture(q0, q0, n, -0.3, 0.001, kLo, kHi, sw), q0);  // out is allowed
+}
+
+TEST(Swivel, ThePostureNeverLeadsTheArmByMoreThanTheCap)
+{
+    const Vec7 n = self_motion_direction(some_jacobian(), Vec7::Zero());
+    Swivel sw;
+    const Vec7 q = home();  // the arm, stuck
+    Vec7 q0 = q;
+    for (int i = 0; i < 5000; ++i) {  // 5 s at 0.3 rad/s would be 1.5 rad
+        q0 = swivel_posture(q0, q, n, 0.3, 0.001, kLo, kHi, sw);
+    }
+    EXPECT_LE((q0 - q).norm(), sw.lead_max_rad + 1e-9);
+    EXPECT_GT((q0 - q).norm(), sw.lead_max_rad - 0.001);
+}
+
+TEST(Swivel, ParametersAreValidated)
+{
+    Swivel sw;
+    EXPECT_EQ(validate_swivel(sw, 25.0, 0.1, 0.5), "");
+    sw.max_rps = 0.6;
+    EXPECT_NE(validate_swivel(sw, 25.0, 0.1, 0.5), "");
+    sw = Swivel{};
+    sw.lead_max_rad = 0.0;
+    EXPECT_NE(validate_swivel(sw, 25.0, 0.1, 0.5), "");
+    sw = Swivel{};
+    EXPECT_NE(validate_swivel(sw, 60.0, 0.1, 0.5), "");  // beyond nullspace_stiffness's range
+    EXPECT_NE(validate_swivel(sw, 25.0, 0.0, 0.5), "");
+    EXPECT_NE(validate_swivel(sw, 25.0, 0.1, std::nan("")), "");
+}

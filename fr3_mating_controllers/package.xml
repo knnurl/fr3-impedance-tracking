@@ -22,6 +22,7 @@
   <depend>rclcpp</depend>
   <depend>rclcpp_lifecycle</depend>
   <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
   <depend>eigen</depend>
   <!-- Robot-specific: provides the robot_model/robot_state semantic
        state interfaces (Jacobian, coriolis, EE pose from libfranka). -->

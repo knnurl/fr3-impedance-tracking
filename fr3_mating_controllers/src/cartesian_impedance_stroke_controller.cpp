@@ -92,6 +92,12 @@ CartesianImpedanceStrokeController::CallbackReturn CartesianImpedanceStrokeContr
         auto_declare<double>("joint_speed_frac", 0.7);
         auto_declare<std::vector<double>>("joint_brake_d",
                                           {120.0, 120.0, 100.0, 100.0, 6.0, 6.0, 3.0});
+        auto_declare<double>("swivel_max_rps", swivel_.max_rps);
+        auto_declare<double>("swivel_margin_rad", swivel_.margin_rad);
+        auto_declare<double>("swivel_lead_max_rad", swivel_.lead_max_rad);
+        auto_declare<double>("swivel_stiffness", swivel_stiffness_);
+        auto_declare<double>("swivel_timeout_s", swivel_timeout_s_);
+        auto_declare<double>("swivel_settle_s", swivel_settle_s_);
     } catch (const std::exception &e) {
         RCLCPP_ERROR(get_node()->get_logger(), "on_init failed: %s", e.what());
         return CallbackReturn::ERROR;
@@ -299,6 +305,29 @@ CartesianImpedanceStrokeController::CallbackReturn CartesianImpedanceStrokeContr
         franka_semantic_components::FrankaRobotModel(arm_id_ + "/" + k_robot_model_interface_name,
                                                      arm_id_ + "/" + k_robot_state_interface_name));
 
+    swivel_.max_rps = get_node()->get_parameter("swivel_max_rps").as_double();
+    swivel_.margin_rad = get_node()->get_parameter("swivel_margin_rad").as_double();
+    swivel_.lead_max_rad = get_node()->get_parameter("swivel_lead_max_rad").as_double();
+    swivel_stiffness_ = get_node()->get_parameter("swivel_stiffness").as_double();
+    swivel_timeout_s_ = get_node()->get_parameter("swivel_timeout_s").as_double();
+    swivel_settle_s_ = get_node()->get_parameter("swivel_settle_s").as_double();
+    const std::string swivel_error =
+        detail::validate_swivel(swivel_, swivel_stiffness_, swivel_timeout_s_, swivel_settle_s_);
+    if (!swivel_error.empty()) {
+        RCLCPP_ERROR(logger, "refusing to configure: %s", swivel_error.c_str());
+        return CallbackReturn::ERROR;
+    }
+    // A swivel rate (rad/s along the arm's self-motion) swings the elbow with
+    // the tool held. It counts only while fresh: whoever sends it must keep
+    // sending, and silence stops the elbow.
+    swivel_sub_ = get_node()->create_subscription<std_msgs::msg::Float64>(
+        "~/swivel_rate", rclcpp::QoS(1), [this](std_msgs::msg::Float64::SharedPtr msg) {
+            swivel_rate_.store(std::isfinite(msg->data) ? msg->data : 0.0);
+            swivel_stamp_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+        });
+
     pose_sub_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
         "~/equilibrium_pose", rclcpp::QoS(1),
         [this](geometry_msgs::msg::PoseStamped::SharedPtr msg) {
@@ -370,6 +399,7 @@ CartesianImpedanceStrokeController::CallbackReturn CartesianImpedanceStrokeContr
     // which re-validates everything.
     param_cb_.reset();
     pose_sub_.reset();
+    swivel_sub_.reset();
     return CallbackReturn::SUCCESS;
 }
 
@@ -577,9 +607,32 @@ controller_interface::return_type CartesianImpedanceStrokeController::update(
     const Eigen::Matrix<double, 7, 6> jt_pinv = jacobian.transpose() * jjt.inverse();
     const Eigen::Matrix<double, 7, 7> nullspace_projector =
         Eigen::Matrix<double, 7, 7>::Identity() - jt_pinv * jacobian;
+
+    // The elbow on request: a fresh swivel rate moves the posture along the
+    // arm's self-motion, from where the arm is when a swivel begins; the tool's
+    // spring keeps the tool. The posture spring stiffens while it moves and
+    // swivel_settle_s after, so the elbow follows through joint friction.
+    const double dt = period.seconds();
+    const double swivel = fresh_swivel_rate();
+    if (swivel != 0.0) {
+        if (!swivelling_) {
+            q_nullspace_ = q_;
+            self_motion_.setZero();
+            swivelling_ = true;
+        }
+        self_motion_ = detail::self_motion_direction(jacobian, self_motion_);
+        q_nullspace_ = detail::swivel_posture(q_nullspace_, q_, self_motion_, swivel, dt,
+                                              wall_.lower, wall_.upper, swivel_);
+        swivel_settle_left_s_ = swivel_settle_s_;
+    } else {
+        swivelling_ = false;
+        swivel_settle_left_s_ = std::max(0.0, swivel_settle_left_s_ - dt);
+    }
+    const double k_ns = swivel_settle_left_s_ > 0.0
+                            ? std::max(nullspace_stiffness_, swivel_stiffness_)
+                            : nullspace_stiffness_;
     const Vector7d tau_nullspace =
-        nullspace_projector *
-        (nullspace_stiffness_ * (q_nullspace_ - q_) - 2.0 * std::sqrt(nullspace_stiffness_) * dq_);
+        nullspace_projector * (k_ns * (q_nullspace_ - q_) - 2.0 * std::sqrt(k_ns) * dq_);
 
     Vector7d tau_raw = tau_task + tau_nullspace + coriolis + tau_wall;
     if (!tau_raw.allFinite()) {
@@ -589,6 +642,21 @@ controller_interface::return_type CartesianImpedanceStrokeController::update(
     }
     write_torque(saturate_torque_rate(clamp_joint_torque(tau_raw)));
     return controller_interface::return_type::OK;
+}
+
+double CartesianImpedanceStrokeController::fresh_swivel_rate() const
+{
+    const std::int64_t stamp = swivel_stamp_ns_.load();
+    if (stamp == 0) {
+        return 0.0;
+    }
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    if (static_cast<double>(now - stamp) > swivel_timeout_s_ * 1e9) {
+        return 0.0;
+    }
+    return swivel_rate_.load();
 }
 
 CartesianImpedanceStrokeController::Vector7d CartesianImpedanceStrokeController::clamp_joint_torque(

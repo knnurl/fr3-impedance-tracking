@@ -76,6 +76,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <lifecycle_msgs/msg/transition_event.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2/LinearMath/Transform.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -143,13 +144,17 @@ struct Params
     double trigger_engage{0.7};
     double trigger_release{0.3};
     // The right stick steps the top speed from slew_mps (START's), between
-    // speed_min_mps and speed_max_mps; B halves the scale to fine_scale.
+    // speed_min_mps and speed_max_mps; B drops the scale to fine_scale.
     double speed_min_mps{0.025};
-    double speed_max_mps{0.15};
+    double speed_max_mps{0.30};
     double speed_step_mps{0.025};
     double stick_engage{0.7};
     double stick_release{0.3};
-    double fine_scale{0.25};
+    double fine_scale{0.125};
+    // The left stick swings the elbow: a rate sent to the controller.
+    std::string swivel_topic;
+    double swivel_max_rps{0.3};
+    double swivel_deadband{0.2};
     std::string grasp_action, move_action, gripper_states_topic;
     double grasp_force_n{20.0};
     double grasp_speed_mps{0.05};
@@ -161,6 +166,9 @@ struct Params
 };
 
 // The feedback message's code for a law event; 0 for none.
+// The impedance controller's own cap on setpoint_slew_rps (validate_slew).
+constexpr double kControllerSlewRpsMax = 1.0;
+
 uint8_t feedback_code(Command::Event event)
 {
     switch (event) {
@@ -336,6 +344,8 @@ public:
             "~/status", rclcpp::QoS(1).reliable().transient_local());
         // Events for the operator's hand; the bridge forwards them to the page.
         feedback_pub_ = create_publisher<TeleopFeedback>("~/feedback", rclcpp::QoS(10).reliable());
+        swivel_pub_ =
+            create_publisher<std_msgs::msg::Float64>(params_.swivel_topic, rclcpp::QoS(1));
         param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
             this, params_.impedance_controller, rmw_qos_profile_parameters, param_group_);
         list_client_ = create_client<ListControllers>(
@@ -457,6 +467,9 @@ private:
         get("teleop_speed_min_mps", p.speed_min_mps);
         get("teleop_speed_max_mps", p.speed_max_mps);
         get("teleop_fine_scale", p.fine_scale);
+        get("teleop_swivel_topic", p.swivel_topic);
+        get("teleop_swivel_max_rps", p.swivel_max_rps);
+        get("teleop_swivel_deadband", p.swivel_deadband);
         get("teleop_speed_step_mps", p.speed_step_mps);
         get("teleop_stick_engage", p.stick_engage);
         get("teleop_stick_release", p.stick_release);
@@ -575,9 +588,15 @@ private:
                 "need teleop_speed_min_mps <= teleop_setpoint_slew_mps <= "
                 "teleop_speed_max_mps <= 0.30 (the controller's slew cap)");
         }
-        if (!(p.speed_max_mps * p.slew_rps / p.slew_mps <= 1.0)) {
-            throw std::runtime_error(
-                "teleop_setpoint_slew_rps scaled to teleop_speed_max_mps must be at most 1.0 rad/s");
+        if (!(p.slew_rps <= kControllerSlewRpsMax)) {
+            throw std::runtime_error("teleop_setpoint_slew_rps must be at most 1.0 rad/s");
+        }
+        // The controller caps the swivel at its own swivel_max_rps (<= 0.5).
+        if (!(p.swivel_max_rps > 0.0 && p.swivel_max_rps <= 0.5)) {
+            throw std::runtime_error("teleop_swivel_max_rps must be in (0, 0.5] rad/s");
+        }
+        if (!(p.swivel_deadband >= 0.0 && p.swivel_deadband < 1.0)) {
+            throw std::runtime_error("teleop_swivel_deadband must be in [0, 1)");
         }
         // Fine mode only ever slows the mapping down.
         if (!(p.fine_scale > 0.0 && p.fine_scale <= p.scale)) {
@@ -725,6 +744,8 @@ private:
         in.button_a = m.button_a;
         in.stick_y = m.thumbstick_y;
         in.button_b = m.button_b;
+        in.left_present = m.left_present;
+        in.left_x = m.left_thumbstick_x;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
         in.squeeze = m.squeeze;
@@ -975,6 +996,8 @@ private:
         cfg.speed_min_mps = params_.speed_min_mps;
         cfg.speed_max_mps = params_.speed_max_mps;
         cfg.fine_scale = params_.fine_scale;
+        cfg.swivel_max_rps = params_.swivel_max_rps;
+        cfg.swivel_deadband = params_.swivel_deadband;
         cfg.speed_step_mps = params_.speed_step_mps;
         cfg.stick_engage = params_.stick_engage;
         cfg.stick_release = params_.stick_release;
@@ -1028,6 +1051,7 @@ private:
         const bool was_active = active_.exchange(false);
         session_.reset();
         cancel_hand();
+        publish_swivel(0.0);  // the elbow holds now, not at the controller's timeout
         {
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             yaw_deg_ = NAN;  // nothing from the last session lingers on the panel
@@ -1103,6 +1127,7 @@ private:
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Robot state stale on %s.",
                                  params_.state_topic.c_str());
             c = session_->interrupt("robot state stale");
+            publish_swivel(0.0);
         } else {
             const auto joints = fresh_joints();
             const teleop_law::Veto veto = [&](const tf2::Transform &eq) -> std::string {
@@ -1132,6 +1157,9 @@ private:
             if (c.speed_mps) {
                 set_speed(*c.speed_mps);
             }
+            // Every tick, zero included: the controller lets a rate count
+            // only while fresh, so a stopped node stops the elbow too.
+            publish_swivel(c.swivel_rps);
             if (c.fault && c.event != Command::Event::kNone) {
                 RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
@@ -1184,6 +1212,17 @@ private:
                   fault_.empty() ? DiagnosticStatus::OK : DiagnosticStatus::WARN);
     }
 
+    // ── the elbow ───────────────────────────────────────────────────────
+
+    void publish_swivel(double rps)
+    {
+        std_msgs::msg::Float64 m;
+        m.data = rps;
+        swivel_pub_->publish(m);
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        swivel_rps_ = rps;
+    }
+
     // ── the speed ───────────────────────────────────────────────────────
 
     // The stick's new top speed: the controller's slew, rotation in
@@ -1191,7 +1230,9 @@ private:
     // Under control_mutex_, from the tick.
     void set_speed(double mps)
     {
-        const double rps = params_.slew_rps * mps / params_.slew_mps;
+        // Rotation in proportion, up to what the controller accepts.
+        const double rps =
+            std::min(kControllerSlewRpsMax, params_.slew_rps * mps / params_.slew_mps);
         auto done = [this, mps](std::shared_future<rcl_interfaces::msg::SetParametersResult> f) {
             const auto result = f.get();
             if (!result.successful) {
@@ -1532,6 +1573,7 @@ private:
         add("speed_min_mps", num(params_.speed_min_mps, 3));
         add("speed_max_mps", num(params_.speed_max_mps, 3));
         add("fine", fine_);
+        add("swivel_rps", num(swivel_rps_, 2));
         status_pub_->publish(msg);
     }
 
@@ -1559,6 +1601,7 @@ private:
     rclcpp::Publisher<DiagnosticStatus>::SharedPtr status_pub_;
     rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr swivel_pub_;
     std::mutex speed_mutex_;  // guards speed_future_: the tick sets it, STOP waits on it
     std::shared_future<rcl_interfaces::msg::SetParametersResult> speed_future_;
     rclcpp::Client<ListControllers>::SharedPtr list_client_;
@@ -1618,6 +1661,7 @@ private:
     std::string rotation_{"-"};  // on or locked, from the tick; - outside a session
     double speed_mps_{NAN};      // the stick's top speed; NaN outside a session
     std::string fine_{"-"};      // B's fine mode, on or off; - outside a session
+    double swivel_rps_{0.0};     // the last swivel rate sent to the controller
 };
 
 int main(int argc, char **argv)

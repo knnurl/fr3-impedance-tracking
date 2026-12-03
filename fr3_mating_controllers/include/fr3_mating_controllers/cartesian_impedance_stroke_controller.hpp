@@ -61,6 +61,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -69,6 +71,7 @@
 #include <controller_interface/controller_interface.hpp>
 #include <franka_semantic_components/franka_robot_model.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include "fr3_mating_controllers/impedance_detail.hpp"
@@ -167,6 +170,22 @@ private:
     Eigen::Quaterniond equilibrium_orientation_ = Eigen::Quaterniond::Identity();
 
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
+
+    // The elbow on request (detail::swivel_posture). The subscription stores
+    // the rate and when it came (steady clock); the RT loop reads both
+    // without locking and treats a rate older than swivel_timeout_s as zero.
+    detail::Swivel swivel_;
+    double swivel_stiffness_{25.0};  // Nm/rad, the posture spring while swivelling
+    double swivel_timeout_s_{0.1};
+    double swivel_settle_s_{0.5};  // the stiffer spring holds this long after the last rate
+    std::atomic<double> swivel_rate_{0.0};
+    std::atomic<std::int64_t> swivel_stamp_ns_{0};
+    // RT-thread only.
+    bool swivelling_{false};
+    double swivel_settle_left_s_{0.0};
+    Vector7d self_motion_ = Vector7d::Zero();
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr swivel_sub_;
+    double fresh_swivel_rate() const;
 };
 
 }  // namespace fr3_mating_controllers

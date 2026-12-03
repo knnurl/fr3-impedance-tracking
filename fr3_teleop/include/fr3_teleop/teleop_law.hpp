@@ -117,12 +117,16 @@ struct Config
     // Hysteresis as the trigger.
     double speed_start_mps{0.10};
     double speed_min_mps{0.025};
-    double speed_max_mps{0.15};
+    double speed_max_mps{0.30};
     double speed_step_mps{0.025};
     double stick_engage{0.7};
     double stick_release{0.3};
     // B toggles fine mode: the hand-to-arm scale drops to fine_scale.
-    double fine_scale{0.25};
+    double fine_scale{0.125};
+    // The left stick swings the elbow with the tool held: past the deadband,
+    // its x maps linearly to a swivel rate up to swivel_max_rps (right is +).
+    double swivel_max_rps{0.3};
+    double swivel_deadband{0.2};
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -404,6 +408,8 @@ struct Input
     bool button_a{false};        // A: the rotation lock
     double stick_y{0.0};         // the stick, -1 pushed away (up) to +1 pulled back: the speed
     bool button_b{false};        // B: fine mode
+    bool left_present{false};    // the page sees a left controller
+    double left_x{0.0};          // its stick, -1 left to +1 right: the elbow
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
     double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
@@ -468,6 +474,9 @@ struct Command
     // The arm's new top speed, when the stick changed it; the node sets the
     // controller's slew to it. Not in `reason`, which marks a clamp.
     std::optional<double> speed_mps;
+    // The elbow's swivel rate this tick, rad/s along the arm's self-motion
+    // (the node sends it to the controller every tick; 0 = hold the elbow).
+    double swivel_rps{0.0};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -686,6 +695,7 @@ private:
         Command c = drive(in, measured_ee, veto, armed, press, squeezed);
         c.gripper = hand;
         c.speed_mps = speed;
+        c.swivel_rps = swivel(in, c.fault);
         if (c.event == Command::Event::kNone) {
             c.event = lock_event;
         }
@@ -696,6 +706,25 @@ private:
             c.event = speed_event;
         }
         return c;
+    }
+
+    // The left stick's swivel rate, in READY and ENGAGED. Zero on a faulty
+    // frame, and after a fault until the stick has been back at rest, so a
+    // stick held through a stall never swings the elbow when frames return.
+    double swivel(const Input &in, bool fault)
+    {
+        const double x = in.left_present && std::isfinite(in.left_x) ? in.left_x : 0.0;
+        const double mag = std::min(1.0, std::abs(x));
+        if (mag <= cfg_.swivel_deadband) {
+            left_release_required_ = false;
+            return 0.0;
+        }
+        if (fault || left_release_required_) {
+            return 0.0;
+        }
+        const double rate =
+            cfg_.swivel_max_rps * (mag - cfg_.swivel_deadband) / (1.0 - cfg_.swivel_deadband);
+        return x > 0.0 ? rate : -rate;
     }
 
     // READY and ENGAGED: the clutch, then the target.
@@ -894,6 +923,7 @@ private:
         a_release_required_ = true;
         stick_release_required_ = true;
         b_release_required_ = true;
+        left_release_required_ = true;
         dragging_ = false;
         vetoed_ = false;
     }
@@ -998,10 +1028,12 @@ private:
     int speed_level_{0};
     int stick_dir_{0};
     bool stick_release_required_{false};
-    // Fine mode (B): the half scale, and B's edge state.
+    // Fine mode (B): the fine scale in force, and B's edge state.
     bool fine_{false};
     bool b_down_{false};
     bool b_release_required_{false};
+    // The left stick (the elbow): a fault asks for it at rest first.
+    bool left_release_required_{false};
 };
 
 }  // namespace teleop_law

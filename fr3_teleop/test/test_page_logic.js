@@ -112,6 +112,13 @@ test('round trip: matched by seq, reported once', () => {
   assert.strictEqual(r.last, 16);
 });
 
+test('the left stick goes in the frame when there is a left controller', () => {
+  assert.ok(!('left' in P.buildFrame(base)));
+  assert.ok(!('left' in P.buildFrame(Object.assign({}, base, {leftAxes: null}))));
+  const f = P.buildFrame(Object.assign({}, base, {leftAxes: [0, 0, 0.5, -2]}));
+  assert.deepStrictEqual(f.left, [0.5, -1]);  // xr-standard axes 2 and 3, clamped
+});
+
 test('round trip: unanswered frames are forgotten', () => {
   const r = new P.RttTracker(2000);
   for (let i = 0; i < 1000; i++) {

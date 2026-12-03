@@ -98,6 +98,7 @@ from rclpy.node import Node  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy  # noqa: E402
 from sensor_msgs.msg import JointState  # noqa: E402
+from std_msgs.msg import Float64  # noqa: E402
 from std_srvs.srv import Trigger  # noqa: E402
 
 IMP = 'cartesian_impedance_stroke_controller'
@@ -115,6 +116,7 @@ TELEOP_SLEW_RPS = PARAMS['teleop_setpoint_slew_rps']
 SPEED_STEP = PARAMS['teleop_speed_step_mps']
 SPEED_MAX = PARAMS['teleop_speed_max_mps']
 FINE_SCALE = PARAMS['teleop_fine_scale']
+SWIVEL_MAX = PARAMS['teleop_swivel_max_rps']
 SCALE = PARAMS['teleop_scale']
 BOX_X = [0.20, 0.55]                         # the panel's box for this run: x max near the arm
 
@@ -306,6 +308,9 @@ class Controller(Node):
         self.declare_parameter('damping_ratio', OPERATOR_ZETA)
         self.declare_parameter('setpoint_slew_mps', OPERATOR_SLEW)
         self.declare_parameter('setpoint_slew_rps', 0.5)
+        self.swivel_lock = threading.Lock()
+        self.swivels = []
+        self.create_subscription(Float64, PARAMS['teleop_swivel_topic'], self._swivel, 10)
 
     def slew(self):
         return float(self.get_parameter('setpoint_slew_mps').value)
@@ -321,6 +326,15 @@ class Controller(Node):
 
     def k_rot(self):
         return list(self.get_parameter('k_rot_tool').value)
+
+    def _swivel(self, m):
+        with self.swivel_lock:
+            self.swivels.append(m.data)
+
+    def swivel(self):
+        """(how many swivel rates have arrived, the last one or None)."""
+        with self.swivel_lock:
+            return len(self.swivels), (self.swivels[-1] if self.swivels else None)
 
 
 class Hand(Node):
@@ -428,6 +442,7 @@ class Headset(Node):
         self.trigger = 0.0
         self.a = False
         self.b = False
+        self.left_x = None                       # the left stick; None = no left controller
         self.stick = 0.0                         # -1 up, +1 down, as WebXR
         self.offset = np.zeros(3)                # a tracking shift on top of the hand
         self.squeeze = False
@@ -458,6 +473,8 @@ class Headset(Node):
         m.button_a = bool(self.a)
         m.thumbstick_y = float(self.stick)
         m.button_b = bool(self.b)
+        m.left_present = self.left_x is not None
+        m.left_thumbstick_x = float(self.left_x or 0.0)
         m.tracked = self.tracked
         m.squeeze = 1.0 if squeeze else 0.0
         m.squeeze_presses = self.presses
@@ -1235,7 +1252,7 @@ def main():
         time.sleep(1.0)
         rise = cell.target()[2] - p0[2]
         check(f'fine: 40 mm of hand moves the target {40 * FINE_SCALE:.0f} mm',
-              abs(rise - 0.04 * FINE_SCALE) < 0.003, f'{rise * 1000:.1f} mm')
+              abs(rise - 0.04 * FINE_SCALE) < 0.0015, f'{rise * 1000:.1f} mm')
         k = len(op.events)
         press_b()
         check('B again: the normal scale', event_after(k, TeleopFeedback.FINE_OFF)
@@ -1254,12 +1271,52 @@ def main():
               and wait_for(lambda: op.status.get('speed_mps') == f'{slower:.3f}', 1.0),
               f'slew {ctl.slew()}, rps {ctl.slew_rps()}, status {op.status.get("speed_mps")}')
         k = len(op.events)
-        for _ in range(4):
+        for _ in range(round((SPEED_MAX - slower) / SPEED_STEP) + 1):  # the ceiling, one more
             flick(-1)
         check('up past START to the ceiling, then a limit, never faster',
               event_after(k, TeleopFeedback.SPEED_LIMIT)
-              and abs(ctl.slew() - SPEED_MAX) < 1e-9, f'slew {ctl.slew()}')
+              and abs(ctl.slew() - SPEED_MAX) < 1e-9
+              and abs(ctl.slew_rps() - min(1.0, TELEOP_SLEW_RPS * SPEED_MAX / TELEOP_SLEW)) < 1e-9,
+              f'slew {ctl.slew()}, rps {ctl.slew_rps()} (the controller caps it at 1.0)')
         flick(+1)                                # left slowed: STOP has a change to undo
+
+        # The elbow: the left stick's rate goes to the controller every tick.
+        def swivel_after(value, seconds=0.5):
+            time.sleep(seconds)
+            return ctl.swivel()
+
+        with hs.lock:
+            hs.left_x = 1.0
+        n0, last = swivel_after(1.0)
+        check('the left stick swings the elbow: full stick is the full rate, to the controller',
+              last is not None and abs(last - SWIVEL_MAX) < 1e-9, f'last {last}')
+        with hs.lock:
+            hs.left_x = 0.6
+        _, last = swivel_after(0.3)
+        check('part stick, part rate past the deadband', last is not None and abs(  # float32 stick
+            last - SWIVEL_MAX * (0.6 - 0.2) / 0.8) < 1e-6, f'last {last}')
+        with hs.lock:
+            hs.left_x = 0.0
+        n1, last = swivel_after(0.5)
+        n2, _ = swivel_after(0.5)
+        check('at rest: zero, still sent every tick', last == 0.0 and n2 - n1 > 30,
+              f'last {last}, {n2 - n1} rates in 0.5 s')
+        with hs.lock:
+            hs.left_x = 1.0
+            hs.on = False                        # the frames stop, the stick still over
+        _, last = swivel_after(0.6)
+        check('stale input: zero to the controller', last == 0.0, f'last {last}')
+        with hs.lock:
+            hs.on = True
+        _, last = swivel_after(0.3)
+        check('frames back, the stick held through: still zero until it rests',
+              last == 0.0, f'last {last}')
+        with hs.lock:
+            hs.left_x = None
+        grip(False)                              # the stall dropped the clutch: grab again
+        time.sleep(0.2)
+        grip(True)
+        time.sleep(0.3)
 
         # A tracking flip mid-turn: one hold, then silence; the wrist stops.
         k = len(op.events)

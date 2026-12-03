@@ -107,6 +107,36 @@ the tracking node caps `zeta` at 0.5 while it runs (see
   and `grip_node`); the panel keeps them apart by refusing to start one while
   another runs.
 
+## The elbow on request (swivel)
+
+Seven joints and a six-DOF task leave one joint direction over: the elbow
+swinging round the shoulder-to-wrist line with the tool held. A
+`std_msgs/Float64` rate on `~/swivel_rate` (rad/s) moves the posture `q_0`
+along that direction, the unit null vector of the Jacobian, so the posture
+term swings the elbow while the task spring keeps the tool. TELEOP sends it
+from the left stick.
+
+- **Only while fresh.** A rate older than `swivel_timeout_s` (0.1 s) counts as
+  zero: a sender must keep sending, and silence stops the elbow.
+- **From where the arm is.** Each swivel starts with `q_0` set to the
+  measured joints; after it, `q_0` stays where the swivel left it.
+- **Bounded.** The rate is capped at `swivel_max_rps` (0.3). A step that
+  would take any joint deeper inside `swivel_margin_rad` (0.2) of a limit is
+  refused (a step back out is allowed), and so is one that would put `q_0`
+  more than `swivel_lead_max_rad` (0.15) from the measured joints, so a
+  blocked elbow cannot wind the posture spring up.
+- **Stiffer while it moves.** The posture spring is `swivel_stiffness`
+  (25 Nm/rad, within `nullspace_stiffness`'s range) while swivelling and
+  `swivel_settle_s` (0.5 s) after, so the elbow follows through joint
+  friction; then `nullspace_stiffness` again.
+- **No direction near a singularity.** Below a smallest-to-largest singular
+  value ratio of 0.02 the leftover motion is more than one direction and
+  nothing moves. The direction keeps its sign from cycle to cycle; at the
+  start of each swivel it turns joint 3 positive.
+- **The tool may move a few millimetres** while the elbow swings: the
+  projector is not dynamically consistent, and the task spring pulls the
+  tool back.
+
 ## Caps that hold whatever the gains
 
 | Cap | Default | What it bounds |
@@ -219,6 +249,8 @@ set be rejected.
 | `k_rot_tool` | `[10, 10, 20]` Nm/rad (tool roll, pitch, yaw) | each 0 to 300 | live |
 | `damping_ratio` | `1.0` | 0.1 to 2.0 (keep at or below 1.0) | live |
 | `nullspace_stiffness` | `5.0` Nm/rad | 0 to 50 | live |
+| `swivel_max_rps`, `swivel_margin_rad`, `swivel_lead_max_rad` | `0.3`, `0.2`, `0.15` | (0, 0.5], [0, 0.5], (0, 0.3] | configure |
+| `swivel_stiffness`, `swivel_timeout_s`, `swivel_settle_s` | `25.0` Nm/rad, `0.1` s, `0.5` s | 0 to 50, (0, 0.5], [0, 5] | configure |
 | `setpoint_slew_mps` | `0.05` m/s | 0.001 to 0.30 | live |
 | `setpoint_slew_rps` | `0.5` rad/s | 0.001 to 1.0 | live |
 | `max_force_n` | `30.0` N | 1 to 100 | configure |

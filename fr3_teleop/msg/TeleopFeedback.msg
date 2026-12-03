@@ -23,7 +23,7 @@ uint8 GRIPPER_OPENED=15     # the Hand opened
 uint8 GRIPPER_FAILED=16     # a Hand action failed (reason says why)
 uint8 SPEED_CHANGED=17      # the stick changed the arm's top speed (reason gives it)
 uint8 SPEED_LIMIT=18        # the stick asked past the fastest or the slowest speed
-uint8 FINE_ON=19            # B: fine mode, the hand moves the arm half as far
+uint8 FINE_ON=19            # B: fine mode, the hand moves the arm a quarter as far
 uint8 FINE_OFF=20           # B again: the normal scale
 
 std_msgs/Header header
