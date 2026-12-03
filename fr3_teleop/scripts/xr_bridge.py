@@ -300,6 +300,7 @@ def to_msg(frame, stamp):
     m.left_present = frame['left_present']
     m.left_thumbstick_x = frame['left_thumbstick_x']
     m.left_thumbstick_y = frame['left_thumbstick_y']
+    m.left_squeeze = frame['left_squeeze']
     m.left_button_x = frame['left_button_x']
     m.left_button_y = frame['left_button_y']
     m.thumbstick_y = frame['thumbstick_y']

@@ -51,13 +51,15 @@ bool[] button_pressed
 float32[] axes
 
 # The left controller (xr-standard axes 2, 3; buttons 4, 5): its stick
-# nudges the tool (y the height, x the twist about the tool's z) and Y
-# starts or stops an EPISODE. X is carried but nothing uses it yet.
+# moves the tool along its own z (y) and twists it about that z (x); with
+# its grip held, x jogs the Franka Hand instead. Y starts or stops an
+# EPISODE. X is carried but nothing uses it yet.
 # left_present is false, and the rest zero, when the page sees no left
 # controller (or an older page sends none).
 bool left_present
 float32 left_thumbstick_x  # -1 left to +1 right
 float32 left_thumbstick_y  # -1 pushed away (up) to +1 pulled toward you
+float32 left_squeeze       # its grip, 0 to 1
 bool left_button_x
 bool left_button_y
 

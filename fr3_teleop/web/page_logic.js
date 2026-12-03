@@ -77,14 +77,16 @@
     if (s.rttMs !== null && s.rttMs !== undefined) {
       frame.rtt_ms = s.rttMs;
     }
-    // The left controller (xr-standard axes 2, 3; buttons 4 = X, 5 = Y): its
-    // stick nudges the tool, Y starts or stops an EPISODE; X is sent, unused.
+    // The left controller (xr-standard axes 2, 3; buttons 1 = grip, 4 = X,
+    // 5 = Y): its stick nudges the tool, or with the grip held jogs the Hand;
+    // Y starts or stops an EPISODE; X is sent, unused.
     if (s.left && s.left.axes && s.left.axes.length >= 4) {
       const b = s.left.buttons || [];
       frame.left = {
         stick: [clamp(Number(s.left.axes[2]), -1, 1), clamp(Number(s.left.axes[3]), -1, 1)],
         x: !!(b[4] && b[4].pressed),
         y: !!(b[5] && b[5].pressed),
+        grip: b[1] && Number.isFinite(Number(b[1].value)) ? clamp(Number(b[1].value), 0, 1) : 0,
       };
     }
     return frame;

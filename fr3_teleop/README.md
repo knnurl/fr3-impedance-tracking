@@ -150,14 +150,19 @@ the handler also takes the extra argument that versions before 10.1 pass.
   `teleop_scale`, re-anchoring the same way.
 - **The elbow on the right stick's x.** Past `teleop_stick_deadband` (0.2),
   and only while the push is mostly sideways (the y axis is the speed's), it
-  is a swivel rate up to `teleop_swivel_max_rps` (0.3 rad/s, right positive),
+  is a swivel rate up to `teleop_swivel_max_rps` (0.45 rad/s, right positive),
   sent to the controller's `~/swivel_rate` every tick, zero included: the
   elbow swings round the shoulder-to-wrist line with the tool held
   ([docs/controller.md](../docs/controller.md)).
-- **The left controller.** Its stick nudges the tool, grip held or not: y the
-  height (up to `teleop_nudge_max_mps`, 0.02 m/s), x a twist about the tool's
-  own z (up to `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the
-  joint-limit veto; with the grip held it adds to the hand's motion.
+- **The left controller.** Its stick nudges the tool, right grip held or
+  not: y along the tool's own z (up to `teleop_nudge_max_mps`, 0.02 m/s; up
+  backs it away from the fingertips), x a twist about that z (up to
+  `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the joint-limit
+  veto; with the right grip held it adds to the hand's motion. With the
+  **left grip** held, x jogs the Franka Hand instead (right opens, left
+  closes, at `teleop_gripper_jog_mps`, 0.03 m/s): a move toward the end of
+  the travel while the stick is over, stopped where the fingers are when it
+  rests. A jog is a move, not a grasp; the trigger's next press grasps.
   **Y** asks the panel for an EPISODE click on `~/episode_toggle`; the panel
   answers EPISODE_STARTED, EPISODE_STOPPED or EPISODE_REFUSED on `~/feedback`.
 - The sticks and buttons count in READY and ENGAGED only. A stale, late or

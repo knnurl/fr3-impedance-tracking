@@ -444,6 +444,8 @@ class Headset(Node):
         self.b = False
         self.stick_x = 0.0                       # the right stick, sideways: the elbow
         self.left_y = 0.0                        # the left stick, up/down: the height
+        self.left_x = 0.0                        # and sideways: the twist, or the Hand's jog
+        self.left_grip = 0.0                     # the left grip: held, x jogs the Hand
         self.left_btn_y = False                  # Y: EPISODE
         self.stick = 0.0                         # -1 up, +1 down, as WebXR
         self.offset = np.zeros(3)                # a tracking shift on top of the hand
@@ -478,6 +480,8 @@ class Headset(Node):
         m.thumbstick_x = float(self.stick_x)
         m.left_present = True
         m.left_thumbstick_y = float(self.left_y)
+        m.left_thumbstick_x = float(self.left_x)
+        m.left_squeeze = float(self.left_grip)
         m.left_button_y = bool(self.left_btn_y)
         m.tracked = self.tracked
         m.squeeze = 1.0 if squeeze else 0.0
@@ -1349,6 +1353,26 @@ def main():
         check('the left stick up, grip released: the tool rises at the nudge speed',
               abs(rise - PARAMS['teleop_nudge_max_mps']) < 0.006, f'{rise * 1000:.1f} mm in 1 s')
 
+        # The left grip held, its stick sideways: the Hand jogs, a move at the
+        # jog speed while the stick is over, stopped where it is when it rests.
+        with hand.lock:
+            hand.slow = True                     # still moving when the stick comes back
+            n_goals, cancelled = len(hand.goals), hand.cancelled
+        with hs.lock:
+            hs.left_grip, hs.left_x = 1.0, -1.0  # left: close
+        time.sleep(0.5)
+        with hs.lock:
+            hs.left_x = 0.0
+        time.sleep(0.5)
+        with hs.lock:
+            hs.left_grip = 0.0
+        with hand.lock:
+            hand.slow = False
+            goals, stopped, width = hand.goals[n_goals:], hand.cancelled - cancelled, hand.width
+        check('left grip + stick left jogs the Hand closed and stops it at rest',
+              goals == [('move', 0.0, PARAMS['teleop_gripper_jog_mps'])] and stopped == 1
+              and 0.0 < width < 0.08, f'goals {goals}, cancelled {stopped}, width {width:.3f}')
+
         # Y: teleop_node asks the panel for an EPISODE, once per press.
         n_asks = op.episode_asks
         with hs.lock:
@@ -1435,10 +1459,12 @@ def main():
         trigger()                                # a close, 3 s long
         time.sleep(1.0)
         n_goals = len(hand.asked())
+        with hand.lock:
+            cancelled0 = hand.cancelled          # the jog's stop came earlier
         r = call(op.stop)
         time.sleep(1.0)
         with hand.lock:
-            width, cancelled = hand.width, hand.cancelled
+            width, cancelled = hand.width, hand.cancelled - cancelled0
         check('STOP cancels a grasp in flight and never opens the Hand',
               bool(r and r.success) and cancelled == 1 and len(hand.asked()) == n_goals
               and hand.asked()[-1][0] == 'grasp' and width < 0.075,

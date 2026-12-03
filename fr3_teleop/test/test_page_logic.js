@@ -119,8 +119,15 @@ test('the left controller goes in the frame when there is one', () => {
   const f = P.buildFrame(Object.assign({}, base, {left: {axes: [0, 0, 0.5, -2],
     buttons: [pressed(false), pressed(false), pressed(false), pressed(false), pressed(true),
       pressed(false)]}}));
-  // xr-standard: axes 2 and 3 the stick (clamped), buttons 4 = X, 5 = Y.
-  assert.deepStrictEqual(f.left, {stick: [0.5, -1], x: true, y: false});
+  // xr-standard: axes 2 and 3 the stick (clamped), buttons 1 = grip, 4 = X, 5 = Y.
+  assert.deepStrictEqual(f.left, {stick: [0.5, -1], x: true, y: false, grip: 0});
+  const held = (v) => P.buildFrame(Object.assign({}, base, {left: {axes: [0, 0, 0, 0],
+    buttons: [pressed(false), {value: v, pressed: v > 0.5}]}})).left.grip;
+  assert.strictEqual(held(0.8), 0.8);
+  assert.strictEqual(held(1.7), 1);
+  assert.strictEqual(held(undefined), 0);  // never NaN: the bridge would drop the frame
+  assert.strictEqual(P.buildFrame(Object.assign({}, base, {left: {axes: [0, 0, 0, 0],
+    buttons: []}})).left.grip, 0);
 });
 
 test('round trip: unanswered frames are forgotten', () => {

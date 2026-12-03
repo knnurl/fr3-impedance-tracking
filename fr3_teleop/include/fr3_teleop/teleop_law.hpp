@@ -126,8 +126,9 @@ struct Config
     // The sticks' analog moves, each past stick_deadband and scaled linearly
     // to its maximum: the right stick's x swings the elbow with the tool held
     // (right is +; only while |x| > |y|, the speed's axis); the left stick
-    // nudges the tool up and down (y) and twists it about its own z (x), in
-    // READY and ENGAGED, grip held or not.
+    // moves the tool along its own z (y; up is back from the fingertips, so up
+    // with the tool pointing down) and twists it about that z (x), in READY
+    // and ENGAGED, grip held or not.
     double swivel_max_rps{0.3};
     double nudge_max_mps{0.02};
     double twist_max_rps{0.3};
@@ -423,6 +424,7 @@ struct Input
     bool left_present{false};    // the page sees a left controller
     double left_x{0.0};          // its stick, -1 left to +1 right: the tool's twist
     double left_y{0.0};          // -1 pushed away (up) to +1 pulled back: the tool's height
+    double left_squeeze{0.0};    // its grip, 0 to 1: held, the stick's x jogs the Hand
     bool left_button_y{false};   // Y: EPISODE start / stop
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
@@ -495,6 +497,10 @@ struct Command
     double swivel_rps{0.0};
     // Y was pressed: the node asks the panel to start or stop an EPISODE.
     bool episode_toggle{false};
+    // The left grip held and its stick pushed sideways: the Hand's fingers
+    // jog, +1 opening, -1 closing, 0 still. The node starts a move on a
+    // change to +-1 and stops the fingers where they are on a change to 0.
+    int gripper_jog{0};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -639,6 +645,7 @@ private:
                         c = nudge_ready(n, measured_ee, veto, bad);
                     }
                     c.swivel_rps = elbow(in, false);
+                    c.gripper_jog = n.jog;
                 }
             }
             return c;
@@ -772,7 +779,7 @@ private:
         // to the hand's motion; in READY it moves the held pose itself.
         const Nudge n = nudge(in);
         if (mode_ == Mode::kEngaged && n.active()) {
-            anchor_.setOrigin(anchor_.getOrigin() + tf2::Vector3(0.0, 0.0, n.dz));
+            anchor_.setOrigin(anchor_.getOrigin() + back_along_tool(n.dz));
             anchor_.setRotation(
                 (anchor_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
                     .normalized());
@@ -782,6 +789,7 @@ private:
             c = nudge_ready(n, measured_ee, veto, {});
         }
         c.gripper = hand;
+        c.gripper_jog = hand == Command::Gripper::kNone ? n.jog : 0;  // a trigger press wins
         c.speed_mps = speed;
         c.swivel_rps = elbow(in, c.fault);
         c.episode_toggle = y_press && !y_release_required_;
@@ -827,16 +835,26 @@ private:
 
     struct Nudge
     {
-        double dz{0.0};      // m this tick, along the base's z
+        double dz{0.0};      // m this tick, back along the tool's z
         double dtheta{0.0};  // rad this tick, about the tool's own z
+        int jog{0};          // the Hand: +1 open, -1 close (the left grip held)
         bool active() const { return dz != 0.0 || dtheta != 0.0; }
     };
 
-    // The left stick this tick: height from y (up is WebXR's -y), twist from
-    // x, each past the deadband. Nothing after a frame fault until the stick
-    // has been back at rest.
+    // The left stick this tick: travel along the tool's z from y (up is
+    // WebXR's -y), twist from x, each past the deadband. With the left grip
+    // held, x jogs the Hand instead (right opens), while the push is mostly
+    // sideways. Nothing after a frame fault until the stick has been back at
+    // rest; nothing outside READY and ENGAGED.
     Nudge nudge(const Input &in)
     {
+        const double squeeze =
+            in.left_present && std::isfinite(in.left_squeeze) ? in.left_squeeze : 0.0;
+        if (squeeze >= cfg_.squeeze_engage) {
+            left_squeezed_ = true;
+        } else if (squeeze <= cfg_.squeeze_release) {
+            left_squeezed_ = false;
+        }
         const double x = in.left_present && std::isfinite(in.left_x) ? in.left_x : 0.0;
         const double y = in.left_present && std::isfinite(in.left_y) ? in.left_y : 0.0;
         const double ux = past_deadband(x);
@@ -845,15 +863,32 @@ private:
             nudge_release_required_ = false;
             return {};
         }
-        if (nudge_release_required_) {
+        if (nudge_release_required_ || (mode_ != Mode::kReady && mode_ != Mode::kEngaged)) {
             return {};
         }
-        return {-uy * cfg_.nudge_max_mps * cfg_.tick_s, ux * cfg_.twist_max_rps * cfg_.tick_s};
+        Nudge n{-uy * cfg_.nudge_max_mps * cfg_.tick_s, ux * cfg_.twist_max_rps * cfg_.tick_s};
+        if (left_squeezed_) {
+            n.dtheta = 0.0;
+            if (std::abs(x) > std::abs(y) && ux != 0.0) {
+                n.jog = ux > 0.0 ? 1 : -1;
+                hand_closed_ = false;  // jogged: the trigger's next press grasps
+            }
+        }
+        return n;
     }
 
-    // The target with every limit applied: the box and the floor, the lead
-    // cap, the tilt-and-twist box around START's orientation, the rotation
-    // lead. `cut` names each that cut; boxed and boxed_q are before the leads.
+    // d metres back along the tool's z (away from the fingertips), in the base
+    // frame, for the orientation last commanded.
+    tf2::Vector3 back_along_tool(double d) const
+    {
+        return tf2::quatRotate(last_.getRotation(), tf2::Vector3(0.0, 0.0, -d));
+    }
+
+    // The target with every limit applied: the tilt-and-twist box around
+    // START's orientation, the rotation lead, the box and the floor, the lead
+    // cap. `cut` names each that cut; boxed and boxed_q are before the leads.
+    // With a pivot (A held), the position is not `want` but wherever puts
+    // the pivot, pivot_m along the tool's z, still for the limited orientation.
     struct Limited
     {
         tf2::Transform eq;
@@ -863,15 +898,18 @@ private:
     };
 
     Limited limit(const tf2::Vector3 &want, const tf2::Quaternion &want_q,
-                  const tf2::Transform &measured_ee) const
+                  const tf2::Transform &measured_ee,
+                  const std::optional<tf2::Vector3> &pivot = std::nullopt) const
     {
         Limited l;
         std::string box_why, lead_why, tilt_why, turn_why;
-        l.boxed = box_target(want, cfg_, &box_why);
-        const tf2::Vector3 p = lead_target(l.boxed, measured_ee.getOrigin(), cfg_, &lead_why);
         l.boxed_q = box_rotation(want_q, start_rot_, cfg_, &tilt_why);
         const tf2::Quaternion q =
             lead_rotation(l.boxed_q, measured_ee.getRotation(), cfg_, &turn_why);
+        const tf2::Vector3 at =
+            pivot ? *pivot - tf2::quatRotate(q, tf2::Vector3(0.0, 0.0, pivot_m_)) : want;
+        l.boxed = box_target(at, cfg_, &box_why);
+        const tf2::Vector3 p = lead_target(l.boxed, measured_ee.getOrigin(), cfg_, &lead_why);
         for (const std::string *part : {&box_why, &lead_why, &tilt_why, &turn_why}) {
             if (!part->empty()) {
                 l.cut += (l.cut.empty() ? "" : ", ") + *part;
@@ -887,7 +925,7 @@ private:
     Command nudge_ready(const Nudge &n, const tf2::Transform &measured_ee, const Veto &veto,
                         const std::string &fault_why)
     {
-        const tf2::Vector3 want = last_.getOrigin() + tf2::Vector3(0.0, 0.0, n.dz);
+        const tf2::Vector3 want = last_.getOrigin() + back_along_tool(n.dz);
         const tf2::Quaternion want_q =
             (last_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
                 .normalized();
@@ -954,23 +992,20 @@ private:
         }
         tf2::Quaternion want_q = (turn * anchor_.getRotation()).normalized();
         tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
+        // A held: rotation only, about the pivot on the tool's z, pivot_m from
+        // the TCP, where the anchor put it. limit() places the TCP for the
+        // orientation it lets through, so the pivot stays put.
+        std::optional<tf2::Vector3> pivot;
         if (pos_locked_) {
-            // A held: rotation only, about the pivot on the tool's z, pivot_m
-            // from the TCP. The tool moves so the pivot stays where the anchor
-            // put it; the orientation is limited first, so the position agrees.
-            const tf2::Vector3 offset(0.0, 0.0, pivot_m_);
-            const tf2::Vector3 pivot =
-                anchor_.getOrigin() + tf2::quatRotate(anchor_.getRotation(), offset);
-            std::string ignored;
-            want_q = lead_rotation(box_rotation(want_q, start_rot_, cfg_, &ignored),
-                                   measured_ee.getRotation(), cfg_, &ignored);
-            want = pivot - tf2::quatRotate(want_q, offset);
+            pivot = anchor_.getOrigin() +
+                    tf2::quatRotate(anchor_.getRotation(), tf2::Vector3(0.0, 0.0, pivot_m_));
+            want = *pivot - tf2::quatRotate(want_q, tf2::Vector3(0.0, 0.0, pivot_m_));
         }
         std::optional<tf2::Transform> raw;
         if (finite_vec(want) && std::isfinite(want_q.w())) {
             raw = tf2::Transform(want_q, want);
         }
-        const Limited l = limit(want, want_q, measured_ee);
+        const Limited l = limit(want, want_q, measured_ee, pivot);
         const tf2::Transform &eq = l.eq;
         const tf2::Vector3 &boxed = l.boxed;
         const tf2::Quaternion &boxed_q = l.boxed_q;
@@ -1250,6 +1285,7 @@ private:
     // The sticks' analog moves and Y: a fault asks for each at rest first.
     bool elbow_release_required_{false};
     bool nudge_release_required_{false};
+    bool left_squeezed_{false};  // the left grip, with the right grip's hysteresis
     bool y_down_{false};
     bool y_release_required_{false};
     // A: how long it has been held, and whether this press may count; held

@@ -214,8 +214,13 @@ Things to know:
   START), and press **B** for fine mode, where the arm moves a quarter as far per
   hand movement. Push the **right stick** sideways to swing the elbow with
   the tool held still, to clear an obstacle or a joint limit. The **left
-  stick** nudges the tool, grip held or not: up and down for height, sideways
-  to twist it about its own axis. Press **Y** to start or stop an EPISODE
+  stick** nudges the tool, grip held or not: up and down along the tool's
+  own axis (up backs it away from the fingertips: straight up with the tool
+  pointing down), sideways to twist it about that axis. Hold the **left
+  grip** and push the left stick sideways to open (right) or close (left)
+  the gripper a little at a time; it stops where it is when the stick comes
+  back. That is a gentle move, not a grasp: press the trigger to grip a part
+  firmly. Press **Y** to start or stop an EPISODE
   recording; the controller tells you which. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine

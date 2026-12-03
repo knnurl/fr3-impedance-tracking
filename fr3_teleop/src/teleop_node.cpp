@@ -171,6 +171,7 @@ struct Params
     double grasp_empty_m{0.003};
     double open_width_m{0.08};
     double open_speed_mps{0.1};
+    double jog_speed_mps{0.03};
 };
 
 // The feedback message's code for a law event; 0 for none.
@@ -533,6 +534,7 @@ private:
         get("teleop_grasp_empty_m", p.grasp_empty_m);
         get("teleop_open_width_m", p.open_width_m);
         get("teleop_open_speed_mps", p.open_speed_mps);
+        get("teleop_gripper_jog_mps", p.jog_speed_mps);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
         const std::pair<const char *, double> must_be_positive[] = {
@@ -682,6 +684,9 @@ private:
             throw std::runtime_error(
                 "teleop_grasp_speed_mps and teleop_open_speed_mps must be in (0, 0.1]");
         }
+        if (!(p.jog_speed_mps > 0.0 && p.jog_speed_mps <= 0.1)) {
+            throw std::runtime_error("teleop_gripper_jog_mps must be in (0, 0.1]");
+        }
         if (!(p.grasp_empty_m < p.open_width_m)) {
             throw std::runtime_error("teleop_grasp_empty_m must be under teleop_open_width_m");
         }
@@ -811,6 +816,7 @@ private:
         in.left_present = m.left_present;
         in.left_x = m.left_thumbstick_x;
         in.left_y = m.left_thumbstick_y;
+        in.left_squeeze = m.left_squeeze;
         in.left_button_y = m.left_button_y;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
@@ -1087,6 +1093,7 @@ private:
         }
         const teleop_law::Input now = latest_input();
         session_.emplace(cfg, seed, now.xr_session, now.space_resets, hand_closed);
+        jog_ = 0;
         last_mode_ = session_->mode();
         fault_.clear();
         active_ = true;  // last: everything the tick reads is in place
@@ -1227,6 +1234,18 @@ private:
             }
             if (c.gripper != Command::Gripper::kNone) {
                 send_hand(c.gripper == Command::Gripper::kClose);
+                jog_ = 0;
+            } else if (c.gripper_jog != jog_) {
+                // The left grip's jog: a move to the end of the travel, at the
+                // jog speed, while the stick is over; stopped where the
+                // fingers are when it comes back.
+                jog_ = c.gripper_jog;
+                if (jog_ == 0) {
+                    cancel_hand();
+                } else {
+                    send_hand_goal(false, jog_ > 0 ? params_.open_width_m : 0.0,
+                                   params_.jog_speed_mps, true);
+                }
             }
             if (c.speed_mps) {
                 set_speed(*c.speed_mps);
@@ -1348,10 +1367,18 @@ private:
     // Under control_mutex_, from the tick.
     void send_hand(bool close)
     {
+        send_hand_goal(close, params_.open_width_m, params_.open_speed_mps, false);
+    }
+
+    // A grasp (close), or a move to `width` at `speed`; a jog's move ends
+    // quietly, wherever it ends.
+    void send_hand_goal(bool close, double width, double speed, bool jog)
+    {
         std::lock_guard<std::mutex> lock(hand_mutex_);
         cancel_hand_locked();
         const uint64_t id = ++hand_id_;
         hand_closing_ = close;
+        hand_jogging_ = jog;
         hand_feedback_width_ = NAN;
         auto &client = close ? static_cast<rclcpp_action::ClientBase &>(*grasp_client_)
                              : static_cast<rclcpp_action::ClientBase &>(*move_client_);
@@ -1385,8 +1412,8 @@ private:
             grasp_client_->async_send_goal(goal, opts);
         } else {
             Move::Goal goal;
-            goal.width = params_.open_width_m;
-            goal.speed = params_.open_speed_mps;
+            goal.width = width;
+            goal.speed = speed;
             rclcpp_action::Client<Move>::SendGoalOptions opts;
             opts.goal_response_callback = [this, id](auto handle) {
                 on_hand_goal(id, handle ? std::static_pointer_cast<void>(handle) : nullptr,
@@ -1467,6 +1494,15 @@ private:
         hand_cancel_ = nullptr;
         if (code == rclcpp_action::ResultCode::CANCELED) {
             hand_state_ = "stopped";
+            return;
+        }
+        if (hand_jogging_) {
+            // At the end of the travel, or blocked by a part: either way the
+            // fingers are where the operator jogged them. Said in the log only.
+            hand_state_ = "jogged";
+            if (code != rclcpp_action::ResultCode::SUCCEEDED || !success) {
+                RCLCPP_INFO(get_logger(), "The Hand's jog ended short: %s", error.c_str());
+            }
             return;
         }
         if (code != rclcpp_action::ResultCode::SUCCEEDED || !success) {
@@ -1705,6 +1741,8 @@ private:
     std::mutex hand_mutex_;
     uint64_t hand_id_{0};
     bool hand_closing_{false};
+    bool hand_jogging_{false};  // the goal in flight is the left grip's jog
+    int jog_{0};                // the jog in force, +1 opening, -1 closing, 0 none; the tick's
     std::function<void()> hand_cancel_;
     double hand_feedback_width_{NAN};
     double hand_width_{NAN};  // from its joint states

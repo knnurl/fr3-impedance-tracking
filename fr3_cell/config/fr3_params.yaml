@@ -135,7 +135,7 @@
     teleop_stick_release: 0.3           # and back inside this before the next one
     teleop_fine_scale: 0.125            # B toggles fine mode: robot metres per hand metre (a quarter of teleop_scale), at most teleop_scale
     teleop_swivel_topic: /cartesian_impedance_stroke_controller/swivel_rate   # the left stick swings the elbow, tool held
-    teleop_swivel_max_rps: 0.3          # rad/s at full right-stick x; the controller caps it again (swivel_max_rps)
+    teleop_swivel_max_rps: 0.45         # rad/s at full right-stick x; the controller caps it again (swivel_max_rps)
     teleop_nudge_max_mps: 0.02          # m/s at full left-stick y: the tool's height, grip held or not; at most 0.05
     teleop_twist_max_rps: 0.3           # rad/s at full left-stick x: the tool turns about its own z; at most 0.5
     teleop_stick_deadband: 0.2          # a stick axis inside this does nothing (elbow, nudge, twist)
@@ -170,6 +170,7 @@
     teleop_grasp_empty_m: 0.003         # m; a grasp that ends under this closed on nothing
     teleop_open_width_m: 0.08           # m, fully open
     teleop_open_speed_mps: 0.1          # m/s, as grip_node's move
+    teleop_gripper_jog_mps: 0.03        # m/s; the left grip held, its stick's x opens (right) or closes the Hand at this speed, (0, 0.1]
 
     # --- GRIP (cell/grip_node.py) ------------------------------------------
     # The panel's GRIP grips a marked cube with the Franka Hand on the

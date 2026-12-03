@@ -78,7 +78,8 @@ struct Feed
     bool left{true};      // a left controller in view
     double left_x{0.0};   // its stick: x the twist, y the height
     double left_y{0.0};
-    bool y{false};  // Y: EPISODE
+    double left_grip{0.0};  // its grip: held, x jogs the Hand
+    bool y{false};          // Y: EPISODE
     Input last;
 
     void grip(bool on)
@@ -105,6 +106,7 @@ struct Feed
         last.left_present = left;
         last.left_x = left_x;
         last.left_y = left_y;
+        last.left_squeeze = left_grip;
         last.left_button_y = y;
         last.tracked = tracked;
         last.visible = visible;
@@ -160,23 +162,23 @@ Command walk(Session &s, Feed &f, const tf2::Vector3 &to, const tf2::Transform &
 
 // Both calibration drags, made physically along the robot's +X, then to its
 // left and up, with a headset at this yaw. Leaves the grip released at kHand.
-void calibrate(Session &s, Feed &f, double yaw)
+void calibrate(Session &s, Feed &f, double yaw, const tf2::Transform &arm = kArm)
 {
     const tf2::Vector3 x_end = kHand + xr_from_base(yaw, tf2::Vector3(0.2, 0.0, 0.0));
     const tf2::Vector3 y_end = kHand + xr_from_base(yaw, tf2::Vector3(0.0, 0.2, 0.15));
-    tick(s, f);
+    tick(s, f, arm);
     f.grip(true);
-    tick(s, f);
-    walk(s, f, x_end);
+    tick(s, f, arm);
+    walk(s, f, x_end, arm);
     f.grip(false);
-    tick(s, f);
-    walk(s, f, kHand);
+    tick(s, f, arm);
+    walk(s, f, kHand, arm);
     f.grip(true);
-    tick(s, f);
-    walk(s, f, y_end);
+    tick(s, f, arm);
+    walk(s, f, y_end, arm);
     f.grip(false);
-    tick(s, f);
-    walk(s, f, kHand);
+    tick(s, f, arm);
+    walk(s, f, kHand, arm);
 }
 
 // Calibrated at yaw 0 and engaged at kHand.
@@ -1962,6 +1964,28 @@ TEST(Nudge, WithTheGripReleasedTheLeftStickMovesTheHeldPoseItself)
     EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // at rest: holds where it went
 }
 
+TEST(Nudge, UpAndDownTravelAlongTheToolsZNotTheBases)
+{
+    // A tool tilted 30 deg about the base x: up on the stick backs it off
+    // along its own axis, so it moves sideways as well as up.
+    const tf2::Quaternion tilted =
+        tf2::Quaternion(tf2::Vector3(1.0, 0.0, 0.0), 30 * kDeg) * kArm.getRotation();
+    const tf2::Transform arm(tilted, kArm.getOrigin());
+    Feed f;
+    Session s(Config{}, arm, f.session, f.resets);
+    calibrate(s, f, 0.0, arm);
+    f.left_y = -1.0;  // pushed away: back from the fingertips
+    Command c;
+    for (int i = 0; i < 50; ++i) {  // 0.5 s at 0.02 m/s
+        c = tick(s, f, arm);
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+    }
+    const tf2::Vector3 moved = c.eq.getOrigin() - arm.getOrigin();
+    const tf2::Vector3 tool_z = tf2::quatRotate(tilted, tf2::Vector3(0, 0, 1));
+    expect_near(moved, tool_z * -0.010, 1e-9);
+    EXPECT_GT(std::abs(moved.y()), 0.004);  // not straight up
+}
+
 TEST(Nudge, TheTwistTurnsTheToolAboutItsOwnZ)
 {
     Feed f;
@@ -2009,6 +2033,79 @@ TEST(Nudge, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
     tick(s, f);
     f.left_y = -1.0;
     EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
+TEST(Jog, TheLeftGripTurnsTheTwistIntoTheHandsJog)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.left_grip = 1.0;
+    f.left_x = 1.0;  // right: open
+    Command c = tick(s, f);
+    EXPECT_EQ(c.gripper_jog, 1);
+    EXPECT_EQ(c.act, Command::Act::kNone);  // the tool does not twist
+    f.left_x = -1.0;                        // left: close
+    EXPECT_EQ(tick(s, f).gripper_jog, -1);
+    f.left_x = 0.0;  // back: still
+    EXPECT_EQ(tick(s, f).gripper_jog, 0);
+    f.left_x = -0.9;  // mostly up: the height, not the Hand
+    f.left_y = -1.0;
+    c = tick(s, f);
+    EXPECT_EQ(c.gripper_jog, 0);
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    f.left_y = 0.0;
+    f.left_grip = 0.0;  // the grip let go: x twists again
+    f.left_x = 1.0;
+    c = tick(s, f);
+    EXPECT_EQ(c.gripper_jog, 0);
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+}
+
+TEST(Jog, WhileDrivingTooAndATriggerPressWins)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.left_grip = 1.0;
+    f.left_x = -1.0;
+    EXPECT_EQ(tick(s, f).gripper_jog, -1);
+    f.trigger = 1.0;  // jogged: the next press grasps
+    Command c = tick(s, f);
+    EXPECT_EQ(c.gripper, Command::Gripper::kClose);
+    EXPECT_EQ(c.gripper_jog, 0);
+}
+
+TEST(Jog, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
+{
+    Feed f;
+    Session s = start(f);
+    f.left_grip = 1.0;
+    f.left_x = 1.0;
+    EXPECT_EQ(tick(s, f).gripper_jog, 0);  // calibrating
+    calibrate(s, f, 0.0);
+    f.left_grip = 1.0;
+    f.left_x = 1.0;
+    EXPECT_EQ(tick(s, f).gripper_jog, 1);
+    EXPECT_EQ(s.tick(f.stall(1.0), kArm).gripper_jog, 0);  // stale: the fingers stop
+    EXPECT_EQ(tick(s, f).gripper_jog, 0);                  // fresh, the stick still over
+    f.left_x = 0.0;
+    tick(s, f);
+    f.left_x = 1.0;
+    EXPECT_EQ(tick(s, f).gripper_jog, 1);
+}
+
+TEST(Jog, TheRightControllerLostStillLetsTheLeftJog)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.tracked = false;
+    f.left_grip = 1.0;
+    f.left_x = 1.0;
+    const Command c = tick(s, f);
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(c.gripper_jog, 1);
 }
 
 TEST(Nudge, StaysInTheBox)
@@ -2088,6 +2185,29 @@ TEST(TranslationLock, ThePivotStaysPutWhileTheToolTurns)
         c.eq.getOrigin() + tf2::quatRotate(c.eq.getRotation(), tf2::Vector3(0, 0, 0.10));
     expect_near(now_pivot, pivot, 1e-6);                              // the pivot did not move
     EXPECT_GT((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.01);  // the TCP did
+}
+
+TEST(TranslationLock, AWristBehindTheHandIsCutSteadilyNotEveryOtherTick)
+{
+    // The arm lagged on 2026-12-03: with the lead cap applied twice the cut
+    // sat on its own boundary and CLAMP flipped on and off every tick.
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    hold_a(s, f, 45);
+    ASSERT_TRUE(s.position_locked());
+    for (int i = 0; i < 10; ++i) {  // 30 deg, at a hand's pace; the wrist stays
+        f.q = tf2::Quaternion(tf2::Vector3(0.0, 1.0, 0.0), 3 * kDeg) * f.q;
+        tick(s, f);
+    }
+    for (int i = 0; i < 30; ++i) {
+        const Command c = tick(s, f);  // the arm never moves: always 30 deg behind
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+        ASSERT_NE(c.reason.find("turn"), std::string::npos) << i << ": '" << c.reason << "'";
+        expect_near(c.eq.getOrigin(), kArm.getOrigin(), 1e-9);  // pivot 0: the TCP stays
+        ASSERT_NEAR(between(c.eq.getRotation(), kArm.getRotation()), Config{}.max_lead_rad, 1e-6)
+            << i;
+    }
 }
 
 TEST(TranslationLock, ANewPivotCountsFromTheNextGrabNeverMidDrive)

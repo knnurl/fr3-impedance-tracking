@@ -160,6 +160,12 @@ def test_the_left_controller_is_optional_and_checked():
     assert out['left_present'] is True
     assert (out['left_thumbstick_x'], out['left_thumbstick_y']) == (0.5, -0.25)
     assert out['left_button_x'] is True and out['left_button_y'] is False
+    assert out['left_squeeze'] == 0.0           # an older page sends no grip
+    out = parse_frame(frame(left={'stick': [0.0, 0.0], 'x': False, 'y': False, 'grip': 0.75}))
+    assert out['left_squeeze'] == 0.75
+    for grip in (1.5, -0.1, 'a', True, float('nan'), None):
+        with pytest.raises(FrameError):
+            parse_frame(frame(left={'stick': [0.0, 0.0], 'x': False, 'y': False, 'grip': grip}))
     for bad in ({'stick': [1.5, 0.0], 'x': False, 'y': False}, {'stick': [0.0], 'x': False,
                 'y': False}, {'stick': [0.0, 0.0], 'x': 1, 'y': False}, [0.0, 0.0], 'x',
                 {'stick': [float('nan'), 0.0], 'x': False, 'y': False}):

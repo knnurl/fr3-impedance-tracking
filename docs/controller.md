@@ -120,7 +120,7 @@ from the left stick.
   zero: a sender must keep sending, and silence stops the elbow.
 - **From where the arm is.** Each swivel starts with `q_0` set to the
   measured joints; after it, `q_0` stays where the swivel left it.
-- **Bounded.** The rate is capped at `swivel_max_rps` (0.3). A step that
+- **Bounded.** The rate is capped at `swivel_max_rps` (0.45 in the yaml). A step that
   would take any joint deeper inside `swivel_margin_rad` (0.2) of a limit is
   refused (a step back out is allowed), and so is one that would put `q_0`
   more than `swivel_lead_max_rad` (0.15) from the measured joints, so a

@@ -171,12 +171,14 @@ def parse_frame(text):
     out['thumbstick_x'] = axis(AXIS_THUMBSTICK_X)
     out['thumbstick_y'] = axis(AXIS_THUMBSTICK_Y)
 
-    # The left controller: {"stick": [x, y], "x": bool, "y": bool}; absent or
-    # null when the page sees no left controller.
+    # The left controller: {"stick": [x, y], "x": bool, "y": bool, "grip": 0-1};
+    # absent or null when the page sees no left controller. "grip" is
+    # optional (an older page sends none): 0.
     left = frame.get('left')
     out['left_present'] = left is not None
     out['left_thumbstick_x'] = out['left_thumbstick_y'] = 0.0
     out['left_button_x'] = out['left_button_y'] = False
+    out['left_squeeze'] = 0.0
     if left is not None:
         if not isinstance(left, dict):
             raise FrameError('"left" must be {"stick": [x, y], "x": bool, "y": bool} or null')
@@ -187,6 +189,11 @@ def parse_frame(text):
             raise FrameError('"left" x and y must be true or false')
         out['left_thumbstick_x'], out['left_thumbstick_y'] = stick
         out['left_button_x'], out['left_button_y'] = left['x'], left['y']
+        grip = left.get('grip', 0.0)
+        if (isinstance(grip, bool) or not isinstance(grip, (int, float))
+                or not 0.0 <= grip <= 1.0):
+            raise FrameError('"left" grip must be a number in [0, 1]')
+        out['left_squeeze'] = float(grip)
 
     rtt = frame.get('rtt_ms')
     out['rtt_ms'] = None if rtt is None else _number(rtt, '"rtt_ms"')
