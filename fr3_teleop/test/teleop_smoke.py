@@ -98,7 +98,7 @@ from rclpy.node import Node  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy  # noqa: E402
 from sensor_msgs.msg import JointState  # noqa: E402
-from std_msgs.msg import Float64  # noqa: E402
+from std_msgs.msg import Empty, Float64  # noqa: E402
 from std_srvs.srv import Trigger  # noqa: E402
 
 IMP = 'cartesian_impedance_stroke_controller'
@@ -442,7 +442,9 @@ class Headset(Node):
         self.trigger = 0.0
         self.a = False
         self.b = False
-        self.left_x = None                       # the left stick; None = no left controller
+        self.stick_x = 0.0                       # the right stick, sideways: the elbow
+        self.left_y = 0.0                        # the left stick, up/down: the height
+        self.left_btn_y = False                  # Y: EPISODE
         self.stick = 0.0                         # -1 up, +1 down, as WebXR
         self.offset = np.zeros(3)                # a tracking shift on top of the hand
         self.squeeze = False
@@ -473,8 +475,10 @@ class Headset(Node):
         m.button_a = bool(self.a)
         m.thumbstick_y = float(self.stick)
         m.button_b = bool(self.b)
-        m.left_present = self.left_x is not None
-        m.left_thumbstick_x = float(self.left_x or 0.0)
+        m.thumbstick_x = float(self.stick_x)
+        m.left_present = True
+        m.left_thumbstick_y = float(self.left_y)
+        m.left_button_y = bool(self.left_btn_y)
         m.tracked = self.tracked
         m.squeeze = 1.0 if squeeze else 0.0
         m.squeeze_presses = self.presses
@@ -514,6 +518,8 @@ class Operator(Node):
         self.events = []                         # TeleopFeedback codes, in order
         self.create_subscription(TeleopFeedback, '/teleop_node/feedback',
                                  lambda m: self.events.append(m.event), 10)
+        self.episode_asks = 0                    # Y presses teleop_node passed to the panel
+        self.create_subscription(Empty, '/teleop_node/episode_toggle', self._episode, 10)
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(DiagnosticStatus, '/teleop_node/status', self._status, latched)
@@ -524,6 +530,9 @@ class Operator(Node):
         self.start = self.create_client(Trigger, '/teleop_node/start_teleop')
         self.stop = self.create_client(Trigger, '/teleop_node/stop_teleop')
         self.params = self.create_client(SetParameters, '/teleop_node/set_parameters')
+
+    def _episode(self, _):
+        self.episode_asks += 1
 
     def _status(self, msg):
         self.status = {kv.key: kv.value for kv in msg.values}
@@ -1280,29 +1289,38 @@ def main():
               f'slew {ctl.slew()}, rps {ctl.slew_rps()} (the controller caps it at 1.0)')
         flick(+1)                                # left slowed: STOP has a change to undo
 
-        # The elbow: the left stick's rate goes to the controller every tick.
+        # The elbow: the right stick's sideways rate, to the controller every tick.
         def swivel_after(value, seconds=0.5):
             time.sleep(seconds)
             return ctl.swivel()
 
         with hs.lock:
-            hs.left_x = 1.0
+            hs.stick_x = 1.0
         n0, last = swivel_after(1.0)
-        check('the left stick swings the elbow: full stick is the full rate, to the controller',
+        check('the right stick sideways swings the elbow: full stick is the full rate',
               last is not None and abs(last - SWIVEL_MAX) < 1e-9, f'last {last}')
         with hs.lock:
-            hs.left_x = 0.6
+            hs.stick_x = 0.6
         _, last = swivel_after(0.3)
         check('part stick, part rate past the deadband', last is not None and abs(  # float32 stick
             last - SWIVEL_MAX * (0.6 - 0.2) / 0.8) < 1e-6, f'last {last}')
         with hs.lock:
-            hs.left_x = 0.0
+            hs.stick_x = 0.0
         n1, last = swivel_after(0.5)
         n2, _ = swivel_after(0.5)
         check('at rest: zero, still sent every tick', last == 0.0 and n2 - n1 > 30,
               f'last {last}, {n2 - n1} rates in 0.5 s')
         with hs.lock:
-            hs.left_x = 1.0
+            hs.stick_x = 1.0
+            hs.tracked = False                   # the right controller out of view
+        _, last = swivel_after(0.5)
+        check('the right controller lost: the arm holds, the elbow still swings',
+              last is not None and abs(last - SWIVEL_MAX) < 1e-6
+              and 'not tracked' in op.state()[1], f'last {last}, {op.state()}')
+        with hs.lock:
+            hs.tracked = True
+        with hs.lock:
+            hs.stick_x = 1.0
             hs.on = False                        # the frames stop, the stick still over
         _, last = swivel_after(0.6)
         check('stale input: zero to the controller', last == 0.0, f'last {last}')
@@ -1312,9 +1330,33 @@ def main():
         check('frames back, the stick held through: still zero until it rests',
               last == 0.0, f'last {last}')
         with hs.lock:
-            hs.left_x = None
+            hs.stick_x = 0.0
         grip(False)                              # the stall dropped the clutch: grab again
         time.sleep(0.2)
+
+        # The left stick, grip released: the height nudge moves the held pose.
+        z0 = cell.target()[2]
+        with hs.lock:
+            hs.left_y = -1.0                     # pushed away: up
+        time.sleep(1.0)
+        with hs.lock:
+            hs.left_y = 0.0
+        time.sleep(0.3)
+        rise = cell.target()[2] - z0
+        check('the left stick up, grip released: the tool rises at the nudge speed',
+              abs(rise - PARAMS['teleop_nudge_max_mps']) < 0.006, f'{rise * 1000:.1f} mm in 1 s')
+
+        # Y: teleop_node asks the panel for an EPISODE, once per press.
+        n_asks = op.episode_asks
+        with hs.lock:
+            hs.left_btn_y = True
+        time.sleep(0.3)
+        with hs.lock:
+            hs.left_btn_y = False
+        time.sleep(0.3)
+        check('Y asks the panel for an EPISODE, once per press', op.episode_asks == n_asks + 1,
+              f'{op.episode_asks - n_asks} asks')
+
         grip(True)
         time.sleep(0.3)
 

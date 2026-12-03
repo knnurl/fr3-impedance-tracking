@@ -152,12 +152,16 @@ def test_a_new_connection_is_not_a_gap_or_a_loss():
     assert r['gaps_over_50ms'] == 0 and r['lost'] == 0
 
 
-def test_the_left_stick_is_optional_and_checked():
+def test_the_left_controller_is_optional_and_checked():
     out = parse_frame(frame())
     assert out['left_present'] is False and out['left_thumbstick_x'] == 0.0
-    out = parse_frame(frame(left=[0.5, -0.25]))
+    assert out['left_button_x'] is False and out['left_button_y'] is False
+    out = parse_frame(frame(left={'stick': [0.5, -0.25], 'x': True, 'y': False}))
     assert out['left_present'] is True
     assert (out['left_thumbstick_x'], out['left_thumbstick_y']) == (0.5, -0.25)
-    for bad in ([1.5, 0.0], [0.0], 'x', [float('nan'), 0.0]):
+    assert out['left_button_x'] is True and out['left_button_y'] is False
+    for bad in ({'stick': [1.5, 0.0], 'x': False, 'y': False}, {'stick': [0.0], 'x': False,
+                'y': False}, {'stick': [0.0, 0.0], 'x': 1, 'y': False}, [0.0, 0.0], 'x',
+                {'stick': [float('nan'), 0.0], 'x': False, 'y': False}):
         with pytest.raises(FrameError):
             parse_frame(frame(left=bad))

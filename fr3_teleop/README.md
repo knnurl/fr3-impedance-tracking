@@ -144,12 +144,23 @@ the handler also takes the extra argument that versions before 10.1 pass.
   tool keeps its orientation and only moves. Toggling re-anchors, so nothing
   jumps. **B** toggles fine mode, `teleop_fine_scale` (0.125, a quarter) in place of
   `teleop_scale`, re-anchoring the same way.
-- **The elbow on the left stick.** Past `teleop_swivel_deadband` (0.2), the
-  left stick's x is a swivel rate up to `teleop_swivel_max_rps` (0.3 rad/s,
-  right positive), sent to the controller's `~/swivel_rate` every tick, zero
-  included: the elbow swings round the shoulder-to-wrist line with the tool
-  held ([docs/controller.md](../docs/controller.md)). In READY and ENGAGED
-  only; zero on any fault, and after one until the stick has been at rest.
+- **The elbow on the right stick's x.** Past `teleop_stick_deadband` (0.2),
+  and only while the push is mostly sideways (the y axis is the speed's), it
+  is a swivel rate up to `teleop_swivel_max_rps` (0.3 rad/s, right positive),
+  sent to the controller's `~/swivel_rate` every tick, zero included: the
+  elbow swings round the shoulder-to-wrist line with the tool held
+  ([docs/controller.md](../docs/controller.md)).
+- **The left controller.** Its stick nudges the tool, grip held or not: y the
+  height (up to `teleop_nudge_max_mps`, 0.02 m/s), x a twist about the tool's
+  own z (up to `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the
+  joint-limit veto; with the grip held it adds to the hand's motion. **X held**
+  locks the position: the hand only turns the tool (A locks the opposite).
+  **Y** asks the panel for an EPISODE click on `~/episode_toggle`; the panel
+  answers EPISODE_STARTED, EPISODE_STOPPED or EPISODE_REFUSED on `~/feedback`.
+- The sticks and buttons count in READY and ENGAGED only. A stale, late or
+  hidden frame stops them, and after one each must be back at rest first. A
+  lost right controller holds the arm but leaves the left stick and the elbow
+  working.
 - **Speed on the right stick.** Each flick up or down steps the controller's
   slew by `teleop_speed_step_mps` (0.025), counted from START's
   `teleop_setpoint_slew_mps` (0.10), between `teleop_speed_min_mps` (0.025)

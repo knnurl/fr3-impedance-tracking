@@ -112,11 +112,15 @@ test('round trip: matched by seq, reported once', () => {
   assert.strictEqual(r.last, 16);
 });
 
-test('the left stick goes in the frame when there is a left controller', () => {
+test('the left controller goes in the frame when there is one', () => {
   assert.ok(!('left' in P.buildFrame(base)));
-  assert.ok(!('left' in P.buildFrame(Object.assign({}, base, {leftAxes: null}))));
-  const f = P.buildFrame(Object.assign({}, base, {leftAxes: [0, 0, 0.5, -2]}));
-  assert.deepStrictEqual(f.left, [0.5, -1]);  // xr-standard axes 2 and 3, clamped
+  assert.ok(!('left' in P.buildFrame(Object.assign({}, base, {left: null}))));
+  const pressed = (p) => ({value: p ? 1 : 0, pressed: p});
+  const f = P.buildFrame(Object.assign({}, base, {left: {axes: [0, 0, 0.5, -2],
+    buttons: [pressed(false), pressed(false), pressed(false), pressed(false), pressed(true),
+      pressed(false)]}}));
+  // xr-standard: axes 2 and 3 the stick (clamped), buttons 4 = X, 5 = Y.
+  assert.deepStrictEqual(f.left, {stick: [0.5, -1], x: true, y: false});
 });
 
 test('round trip: unanswered frames are forgotten', () => {
@@ -166,7 +170,8 @@ test('every feedback event has a pattern, a tone and a text', () => {
   const names = ['STARTED', 'DRAG_ACCEPTED', 'CALIBRATED', 'DRAG_REJECTED', 'ENGAGED', 'RELEASED',
     'FAULT', 'CLAMP_ON', 'CLAMP_OFF', 'STOPPED', 'ROTATION_LOCKED', 'ROTATION_UNLOCKED',
     'GRIPPER_CLOSED', 'GRIPPER_EMPTY', 'GRIPPER_OPENED', 'GRIPPER_FAILED', 'SPEED_CHANGED',
-    'SPEED_LIMIT', 'FINE_ON', 'FINE_OFF'];
+    'SPEED_LIMIT', 'FINE_ON', 'FINE_OFF', 'EPISODE_STARTED', 'EPISODE_STOPPED',
+    'EPISODE_REFUSED'];
   assert.deepStrictEqual(Object.keys(P.HAPTICS).sort(), names.slice().sort());
   for (const n of names) {
     const d = P.describeEvent(n, '');

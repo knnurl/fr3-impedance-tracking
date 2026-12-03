@@ -50,12 +50,16 @@ float32[] button_values
 bool[] button_pressed
 float32[] axes
 
-# The left controller's stick (xr-standard axes 2, 3), for the elbow: x
-# swings it with the tool held. left_present is false, and both are 0, when
-# the page sees no left controller (or an older page sends none).
+# The left controller (xr-standard axes 2, 3; buttons 4, 5): its stick
+# nudges the tool (y the height, x the twist about the tool's z), X held
+# locks the position (rotation only), Y starts or stops an EPISODE.
+# left_present is false, and the rest zero, when the page sees no left
+# controller (or an older page sends none).
 bool left_present
 float32 left_thumbstick_x  # -1 left to +1 right
 float32 left_thumbstick_y  # -1 pushed away (up) to +1 pulled toward you
+bool left_button_x
+bool left_button_y
 
 # Reference-space reset events (a recentre) seen since the page started. A
 # count rather than a flag, so a dropped message cannot hide one.

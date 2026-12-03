@@ -50,7 +50,8 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image, JointState
-from std_msgs.msg import Header, String
+from fr3_teleop.msg import TeleopFeedback
+from std_msgs.msg import Empty, Header, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
@@ -64,7 +65,8 @@ from core import (COLLISION_TORQUE_NM, COLLISION_WRENCH, CONTACT_TORQUE_NM,
                   GRIP_SRV, PLACE_SRV, PLACE_AT_SRV, GRIP_STOP_SRV, GRIP_PARAMS_SRV,
                   GRIP_STATUS_TOPIC, VISION_PARAMS_SRV,
                   TELEOP_START_SRV, TELEOP_STOP_SRV, TELEOP_PARAMS_SRV, TELEOP_STATUS_TOPIC,
-                  TELEOP_LINK_TOPIC, run_resumable)
+                  TELEOP_LINK_TOPIC, TELEOP_EPISODE_TOPIC, TELEOP_FEEDBACK_TOPIC,
+                  run_resumable)
 
 from state_relay import start_throttle, stop_throttle   # noqa: E402
 
@@ -256,6 +258,13 @@ class CellNodeBase(Node):
                                                     TELEOP_PARAMS_SRV)
         self._teleop_status = None  # (fields, monotonic stamp)
         self._teleop_link = None    # xr_bridge's ~/link, the same way
+        # Y on the headset: teleop_node asks for an EPISODE click. The answer
+        # goes back on its feedback topic, so the operator feels it.
+        self._episode_asks = 0
+        self.create_subscription(Empty, TELEOP_EPISODE_TOPIC, self._episode_ask_cb, 10)
+        self.teleop_feedback_pub = self.create_publisher(
+            TeleopFeedback, TELEOP_FEEDBACK_TOPIC,
+            QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
         self.create_subscription(DiagnosticStatus, TELEOP_LINK_TOPIC, self._teleop_link_cb, 10)
         self.create_subscription(
             DiagnosticStatus, TELEOP_STATUS_TOPIC, self._teleop_status_cb,
@@ -683,6 +692,24 @@ class CellNodeBase(Node):
         f = {kv.key: kv.value for kv in m.values}
         with self._lock:
             self._teleop_link = (f, time.monotonic())
+
+    def _episode_ask_cb(self, _):
+        with self._lock:
+            self._episode_asks += 1
+
+    def episode_asks(self):
+        """How many EPISODE clicks the headset (Y) has asked for so far."""
+        with self._lock:
+            return self._episode_asks
+
+    def teleop_feedback(self, name, reason=''):
+        """An event for the operator's hand, as teleop_node sends them: name is
+        a TeleopFeedback constant's name (EPISODE_STARTED, ...)."""
+        m = TeleopFeedback()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.event = getattr(TeleopFeedback, name)
+        m.reason = reason
+        self.teleop_feedback_pub.publish(m)
 
     def teleop_link(self):
         """(fields, age_s) of xr_bridge's latest ~/link report, or None."""

@@ -218,11 +218,11 @@
     return null;
   }
 
-  // The left controller's gamepad axes (its stick swings the elbow), or null.
-  function leftAxes(session) {
+  // The left controller's gamepad (its stick nudges the tool; X and Y), or null.
+  function leftPad(session) {
     for (const s of session.inputSources) {
       if (s.handedness === 'left' && s.gamepad) {
-        return s.gamepad.axes;
+        return {axes: s.gamepad.axes, buttons: s.gamepad.buttons};
       }
     }
     return null;
@@ -247,7 +247,7 @@
       pose: pose ? pose.transform : null, emulated: pose ? pose.emulatedPosition : false,
       buttons: pad ? pad.buttons : [], axes: pad ? pad.axes : [],
       presses: presses.update(state.squeeze), rttMs: rtt.take(),
-      leftAxes: leftAxes(session),
+      left: leftPad(session),
     }));
     seq = (seq + 1) >>> 0;
     paint(session);

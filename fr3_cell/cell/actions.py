@@ -319,6 +319,7 @@ class Cell:
         self.episode = Episode()
         self.episode_note = ''
         self._episode_click = threading.Lock()
+        self._episode_asks_seen = 0
         node.on_mode_change = self._on_mode_change
         node.on_sample = self._sample
         self._read_calib_meta()
@@ -468,6 +469,10 @@ class Cell:
         tk = n.teleop_link()
         if tk is not None:
             s.teleop_link, s.teleop_link_age = dict(tk[0]), tk[1]
+        asks = n.episode_asks()
+        if asks != self._episode_asks_seen:   # Y on the headset: the EPISODE chip's click
+            self._episode_asks_seen = asks
+            threading.Thread(target=self._episode_from_headset, daemon=True).start()
         s.teleop_node_up = n.teleop_start_cli.service_is_ready()
         s.teleoping = self.teleoping
         s.teleop_enabled = p.teleop_enabled
@@ -1810,6 +1815,16 @@ class Cell:
                                           else f'NOT recorded ({v_msg}) - launch with '
                                                'vision_source:=standalone to record them'))
         return ok, msg
+
+    def _episode_from_headset(self):
+        """Y on the headset: the EPISODE chip's click, answered on the
+        controller (started, stopped, or refused with the reason)."""
+        ok, msg = self.episode_click()
+        if not ok:
+            self.n.teleop_feedback('EPISODE_REFUSED', msg)
+        else:
+            self.n.teleop_feedback('EPISODE_STARTED' if self.episode.running()
+                                   else 'EPISODE_STOPPED', '')
 
     def episode_click(self):
         """EPISODE, act_data_collector.py's one button, two clicks. First:

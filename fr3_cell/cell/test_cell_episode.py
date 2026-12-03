@@ -119,6 +119,7 @@ class Node:
     def __init__(self, grip_busy=False):
         self.moves = []
         self.grip_busy = grip_busy
+        self.felt = []                       # what the operator's controller was told
 
     def hand_move(self, width_m, speed_mps):
         self.moves.append((width_m, speed_mps, time.time_ns()))
@@ -128,13 +129,16 @@ class Node:
     def grip_status(self):
         return {'state': 'busy' if self.grip_busy else 'idle'}
 
+    def teleop_feedback(self, name, reason=''):
+        self.felt.append((name, reason))
+
 
 def _cell(node):
     c = types.SimpleNamespace(n=node, episode=actions.Episode(), episode_note='',
                               _episode_click=threading.Lock(), logs=[], traces=[])
     c.say = c.logs.append
     c.trace = c.traces.append
-    for name in ('episode_click', '_episode_start', '_episode_stop'):
+    for name in ('episode_click', '_episode_start', '_episode_stop', '_episode_from_headset'):
         setattr(c, name, types.MethodType(getattr(actions.Cell, name), c))
     return c
 
@@ -210,3 +214,22 @@ def test_a_control_file_left_recording_is_cleared(folder):
         json.dumps({'recording': True, 'images_dir': str(folder / 'old')}))
     actions.Episode()
     assert _ctrl(folder) == {'recording': False, 'images_dir': ''}
+
+
+def test_y_on_the_headset_starts_and_stops_and_the_hand_feels_which(folder, camera, joints):
+    node = Node()
+    c = _cell(node)
+    c._episode_from_headset()
+    assert c.episode.running() and node.felt == [('EPISODE_STARTED', '')]
+    time.sleep(1.0)
+    c._episode_from_headset()
+    assert not c.episode.running() and node.felt[-1] == ('EPISODE_STOPPED', '')
+    assert len(list(folder.glob('episode_*'))) == 1
+
+
+def test_y_without_camera_frames_is_refused_and_says_why(folder):
+    node = Node()
+    c = _cell(node)
+    c._episode_from_headset()
+    assert len(node.felt) == 1 and node.felt[0][0] == 'EPISODE_REFUSED'
+    assert 'DISCARDED' in node.felt[0][1]

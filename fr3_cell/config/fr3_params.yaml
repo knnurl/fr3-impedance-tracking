@@ -135,8 +135,10 @@
     teleop_stick_release: 0.3           # and back inside this before the next one
     teleop_fine_scale: 0.125            # B toggles fine mode: robot metres per hand metre (a quarter of teleop_scale), at most teleop_scale
     teleop_swivel_topic: /cartesian_impedance_stroke_controller/swivel_rate   # the left stick swings the elbow, tool held
-    teleop_swivel_max_rps: 0.3          # rad/s at full stick; the controller caps it again (swivel_max_rps)
-    teleop_swivel_deadband: 0.2         # stick x inside this is no swivel
+    teleop_swivel_max_rps: 0.3          # rad/s at full right-stick x; the controller caps it again (swivel_max_rps)
+    teleop_nudge_max_mps: 0.02          # m/s at full left-stick y: the tool's height, grip held or not; at most 0.05
+    teleop_twist_max_rps: 0.3           # rad/s at full left-stick x: the tool turns about its own z; at most 0.5
+    teleop_stick_deadband: 0.2          # a stick axis inside this does nothing (elbow, nudge, twist)
     teleop_damping_ratio_max: 0.5       # = track_damping_ratio: the 40 Hz wrist buzz at zeta 1.0
     teleop_calib_min_m: 0.15            # m; a calibration drag this long keeps ~2 mm noise under 1 deg of yaw
     teleop_calib_max_slope: 0.25        # |vertical| / horizontal of a drag, ~14 deg

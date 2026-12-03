@@ -171,17 +171,22 @@ def parse_frame(text):
     out['thumbstick_x'] = axis(AXIS_THUMBSTICK_X)
     out['thumbstick_y'] = axis(AXIS_THUMBSTICK_Y)
 
-    # The left controller's stick, [x, y], for the elbow; absent or null when
-    # the page sees no left controller.
+    # The left controller: {"stick": [x, y], "x": bool, "y": bool}; absent or
+    # null when the page sees no left controller.
     left = frame.get('left')
-    if left is None:
-        out['left_present'], out['left_thumbstick_x'], out['left_thumbstick_y'] = False, 0.0, 0.0
-    else:
-        stick = _vector(left, 2, '"left"')
+    out['left_present'] = left is not None
+    out['left_thumbstick_x'] = out['left_thumbstick_y'] = 0.0
+    out['left_button_x'] = out['left_button_y'] = False
+    if left is not None:
+        if not isinstance(left, dict):
+            raise FrameError('"left" must be {"stick": [x, y], "x": bool, "y": bool} or null')
+        stick = _vector(left.get('stick'), 2, '"left" stick')
         if any(not -1.0 <= v <= 1.0 for v in stick):
-            raise FrameError('"left" axes must be in [-1, 1]')
-        out['left_present'] = True
+            raise FrameError('"left" stick axes must be in [-1, 1]')
+        if not isinstance(left.get('x'), bool) or not isinstance(left.get('y'), bool):
+            raise FrameError('"left" x and y must be true or false')
         out['left_thumbstick_x'], out['left_thumbstick_y'] = stick
+        out['left_button_x'], out['left_button_y'] = left['x'], left['y']
 
     rtt = frame.get('rtt_ms')
     out['rtt_ms'] = None if rtt is None else _number(rtt, '"rtt_ms"')

@@ -76,6 +76,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <lifecycle_msgs/msg/transition_event.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2/LinearMath/Transform.h>
@@ -151,10 +152,13 @@ struct Params
     double stick_engage{0.7};
     double stick_release{0.3};
     double fine_scale{0.125};
-    // The left stick swings the elbow: a rate sent to the controller.
+    // The right stick's x swings the elbow (a rate sent to the controller);
+    // the left stick nudges the tool's height and twist.
     std::string swivel_topic;
     double swivel_max_rps{0.3};
-    double swivel_deadband{0.2};
+    double nudge_max_mps{0.02};
+    double twist_max_rps{0.3};
+    double stick_deadband{0.2};
     std::string grasp_action, move_action, gripper_states_topic;
     double grasp_force_n{20.0};
     double grasp_speed_mps{0.05};
@@ -346,6 +350,10 @@ public:
         feedback_pub_ = create_publisher<TeleopFeedback>("~/feedback", rclcpp::QoS(10).reliable());
         swivel_pub_ =
             create_publisher<std_msgs::msg::Float64>(params_.swivel_topic, rclcpp::QoS(1));
+        // Y: start or stop an EPISODE. The panel listens, runs it, and reports
+        // started, stopped or refused on ~/feedback, as teleop's own events.
+        episode_pub_ =
+            create_publisher<std_msgs::msg::Empty>("~/episode_toggle", rclcpp::QoS(10).reliable());
         param_client_ = std::make_shared<rclcpp::AsyncParametersClient>(
             this, params_.impedance_controller, rmw_qos_profile_parameters, param_group_);
         list_client_ = create_client<ListControllers>(
@@ -469,7 +477,9 @@ private:
         get("teleop_fine_scale", p.fine_scale);
         get("teleop_swivel_topic", p.swivel_topic);
         get("teleop_swivel_max_rps", p.swivel_max_rps);
-        get("teleop_swivel_deadband", p.swivel_deadband);
+        get("teleop_nudge_max_mps", p.nudge_max_mps);
+        get("teleop_twist_max_rps", p.twist_max_rps);
+        get("teleop_stick_deadband", p.stick_deadband);
         get("teleop_speed_step_mps", p.speed_step_mps);
         get("teleop_stick_engage", p.stick_engage);
         get("teleop_stick_release", p.stick_release);
@@ -595,8 +605,15 @@ private:
         if (!(p.swivel_max_rps > 0.0 && p.swivel_max_rps <= 0.5)) {
             throw std::runtime_error("teleop_swivel_max_rps must be in (0, 0.5] rad/s");
         }
-        if (!(p.swivel_deadband >= 0.0 && p.swivel_deadband < 1.0)) {
-            throw std::runtime_error("teleop_swivel_deadband must be in [0, 1)");
+        if (!(p.stick_deadband >= 0.0 && p.stick_deadband < 1.0)) {
+            throw std::runtime_error("teleop_stick_deadband must be in [0, 1)");
+        }
+        // The nudges are fine adjustments, well under the slowest speed step.
+        if (!(p.nudge_max_mps > 0.0 && p.nudge_max_mps <= 0.05)) {
+            throw std::runtime_error("teleop_nudge_max_mps must be in (0, 0.05] m/s");
+        }
+        if (!(p.twist_max_rps > 0.0 && p.twist_max_rps <= 0.5)) {
+            throw std::runtime_error("teleop_twist_max_rps must be in (0, 0.5] rad/s");
         }
         // Fine mode only ever slows the mapping down.
         if (!(p.fine_scale > 0.0 && p.fine_scale <= p.scale)) {
@@ -744,8 +761,12 @@ private:
         in.button_a = m.button_a;
         in.stick_y = m.thumbstick_y;
         in.button_b = m.button_b;
+        in.stick_x = m.thumbstick_x;
         in.left_present = m.left_present;
         in.left_x = m.left_thumbstick_x;
+        in.left_y = m.left_thumbstick_y;
+        in.left_button_x = m.left_button_x;
+        in.left_button_y = m.left_button_y;
         in.tracked = m.tracked;
         in.visible = m.visibility == "visible";
         in.squeeze = m.squeeze;
@@ -997,7 +1018,10 @@ private:
         cfg.speed_max_mps = params_.speed_max_mps;
         cfg.fine_scale = params_.fine_scale;
         cfg.swivel_max_rps = params_.swivel_max_rps;
-        cfg.swivel_deadband = params_.swivel_deadband;
+        cfg.nudge_max_mps = params_.nudge_max_mps;
+        cfg.twist_max_rps = params_.twist_max_rps;
+        cfg.stick_deadband = params_.stick_deadband;
+        cfg.tick_s = params_.period_s;
         cfg.speed_step_mps = params_.speed_step_mps;
         cfg.stick_engage = params_.stick_engage;
         cfg.stick_release = params_.stick_release;
@@ -1060,6 +1084,7 @@ private:
             rotation_ = "-";
             speed_mps_ = NAN;
             fine_ = "-";
+            position_ = "-";
         }
         if (!was_active && !restore_) {
             if (!starting_) {
@@ -1160,6 +1185,10 @@ private:
             // Every tick, zero included: the controller lets a rate count
             // only while fresh, so a stopped node stops the elbow too.
             publish_swivel(c.swivel_rps);
+            if (c.episode_toggle) {
+                // The panel runs EPISODE and answers on ~/feedback itself.
+                episode_pub_->publish(std_msgs::msg::Empty());
+            }
             if (c.fault && c.event != Command::Event::kNone) {
                 RCLCPP_WARN(get_logger(), "%s", c.reason.c_str());  // once per fault
             }
@@ -1206,6 +1235,7 @@ private:
             rotation_ = session_->rotation_locked() ? "locked" : "on";
             speed_mps_ = session_->speed_mps();
             fine_ = session_->fine() ? "on" : "off";
+            position_ = session_->position_locked() ? "locked" : "on";
         }
         const std::string reason = !fault_.empty() ? fault_ : c.reason;
         set_state(mode_name(mode), reason,
@@ -1574,6 +1604,7 @@ private:
         add("speed_max_mps", num(params_.speed_max_mps, 3));
         add("fine", fine_);
         add("swivel_rps", num(swivel_rps_, 2));
+        add("position", position_);
         status_pub_->publish(msg);
     }
 
@@ -1602,6 +1633,7 @@ private:
     rclcpp::Publisher<TeleopFeedback>::SharedPtr feedback_pub_;
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr swivel_pub_;
+    rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr episode_pub_;
     std::mutex speed_mutex_;  // guards speed_future_: the tick sets it, STOP waits on it
     std::shared_future<rcl_interfaces::msg::SetParametersResult> speed_future_;
     rclcpp::Client<ListControllers>::SharedPtr list_client_;
@@ -1662,6 +1694,7 @@ private:
     double speed_mps_{NAN};      // the stick's top speed; NaN outside a session
     std::string fine_{"-"};      // B's fine mode, on or off; - outside a session
     double swivel_rps_{0.0};     // the last swivel rate sent to the controller
+    std::string position_{"-"};  // X held: locked (rotation only); on; - outside a session
 };
 
 int main(int argc, char **argv)

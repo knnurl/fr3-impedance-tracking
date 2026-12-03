@@ -207,8 +207,12 @@ Things to know:
   opens it; STOP NOW never opens it. Flick the **right stick** up for a
   faster arm and down for a slower one (0.025 to 0.30 m/s, 0.10 at every
   START), and press **B** for fine mode, where the arm moves a quarter as far per
-  hand movement. Push the **left stick** left or right to swing the elbow
-  with the tool held still, to clear an obstacle or a joint limit. In TELEOP
+  hand movement. Push the **right stick** sideways to swing the elbow with
+  the tool held still, to clear an obstacle or a joint limit. The **left
+  stick** nudges the tool, grip held or not: up and down for height, sideways
+  to twist it about its own axis. Hold **X** for rotation only (the hand turns
+  the tool and never moves it), and press **Y** to start or stop an EPISODE
+  recording; the controller tells you which. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on. The controller vibrates at each step. While TELEOP runs, the gains, the speed

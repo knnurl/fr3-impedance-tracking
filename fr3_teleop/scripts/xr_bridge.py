@@ -72,6 +72,9 @@ FEEDBACK_NAMES = {
     TeleopFeedback.GRIPPER_FAILED: 'GRIPPER_FAILED',
     TeleopFeedback.SPEED_CHANGED: 'SPEED_CHANGED', TeleopFeedback.SPEED_LIMIT: 'SPEED_LIMIT',
     TeleopFeedback.FINE_ON: 'FINE_ON', TeleopFeedback.FINE_OFF: 'FINE_OFF',
+    TeleopFeedback.EPISODE_STARTED: 'EPISODE_STARTED',
+    TeleopFeedback.EPISODE_STOPPED: 'EPISODE_STOPPED',
+    TeleopFeedback.EPISODE_REFUSED: 'EPISODE_REFUSED',
 }
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 
@@ -295,6 +298,8 @@ def to_msg(frame, stamp):
     m.left_present = frame['left_present']
     m.left_thumbstick_x = frame['left_thumbstick_x']
     m.left_thumbstick_y = frame['left_thumbstick_y']
+    m.left_button_x = frame['left_button_x']
+    m.left_button_y = frame['left_button_y']
     m.thumbstick_y = frame['thumbstick_y']
     m.button_values = frame['button_values']
     m.button_pressed = frame['button_pressed']

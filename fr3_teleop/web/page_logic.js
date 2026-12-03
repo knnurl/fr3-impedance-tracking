@@ -77,9 +77,15 @@
     if (s.rttMs !== null && s.rttMs !== undefined) {
       frame.rtt_ms = s.rttMs;
     }
-    // The left controller's stick (xr-standard axes 2, 3): the elbow.
-    if (s.leftAxes && s.leftAxes.length >= 4) {
-      frame.left = [clamp(Number(s.leftAxes[2]), -1, 1), clamp(Number(s.leftAxes[3]), -1, 1)];
+    // The left controller (xr-standard axes 2, 3; buttons 4 = X, 5 = Y): its
+    // stick nudges the tool, X held turns it only, Y starts or stops an EPISODE.
+    if (s.left && s.left.axes && s.left.axes.length >= 4) {
+      const b = s.left.buttons || [];
+      frame.left = {
+        stick: [clamp(Number(s.left.axes[2]), -1, 1), clamp(Number(s.left.axes[3]), -1, 1)],
+        x: !!(b[4] && b[4].pressed),
+        y: !!(b[5] && b[5].pressed),
+      };
     }
     return frame;
   }
@@ -241,6 +247,9 @@
     SPEED_LIMIT: [[0.7, 60, 60], [0.7, 60, 0]],            // two firm taps: no further that way
     FINE_ON: [[0.8, 250, 100], [0.8, 50, 0]],              // long, then short: fine
     FINE_OFF: [[0.6, 50, 0]],                              // one short: normal again
+    EPISODE_STARTED: [[0.7, 80, 80], [0.7, 80, 0]],        // two firm: recording
+    EPISODE_STOPPED: [[0.7, 400, 0]],                      // one long: stopped and saved
+    EPISODE_REFUSED: [[1.0, 120, 60], [1.0, 120, 60], [1.0, 120, 0]],  // three hard: not done
   };
 
   // A pattern as pulses at times from now, for setTimeout.
@@ -262,6 +271,7 @@
     STOPPED: 'idle', ROTATION_LOCKED: 'info', ROTATION_UNLOCKED: 'live', GRIPPER_CLOSED: 'good',
     GRIPPER_EMPTY: 'warn', GRIPPER_OPENED: 'good', GRIPPER_FAILED: 'bad',
     SPEED_CHANGED: 'info', SPEED_LIMIT: 'warn', FINE_ON: 'info', FINE_OFF: 'live',
+    EPISODE_STARTED: 'live', EPISODE_STOPPED: 'good', EPISODE_REFUSED: 'bad',
   };
   const EVENT_TEXT = {
     STARTED: 'Calibrate: drag about 20 cm along the robot\'s +X',
@@ -284,6 +294,9 @@
     SPEED_LIMIT: 'Speed at its limit',
     FINE_ON: 'Fine mode: the arm moves a quarter as far (B to leave)',
     FINE_OFF: 'Normal scale again',
+    EPISODE_STARTED: 'EPISODE recording (Y to stop)',
+    EPISODE_STOPPED: 'EPISODE stopped and saved',
+    EPISODE_REFUSED: 'EPISODE not done: see why below',
   };
 
   function describeEvent(name, reason) {

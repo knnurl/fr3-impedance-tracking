@@ -123,10 +123,16 @@ struct Config
     double stick_release{0.3};
     // B toggles fine mode: the hand-to-arm scale drops to fine_scale.
     double fine_scale{0.125};
-    // The left stick swings the elbow with the tool held: past the deadband,
-    // its x maps linearly to a swivel rate up to swivel_max_rps (right is +).
+    // The sticks' analog moves, each past stick_deadband and scaled linearly
+    // to its maximum: the right stick's x swings the elbow with the tool held
+    // (right is +; only while |x| > |y|, the speed's axis); the left stick
+    // nudges the tool up and down (y) and twists it about its own z (x), in
+    // READY and ENGAGED, grip held or not.
     double swivel_max_rps{0.3};
-    double swivel_deadband{0.2};
+    double nudge_max_mps{0.02};
+    double twist_max_rps{0.3};
+    double stick_deadband{0.2};
+    double tick_s{0.01};  // the node's tick, for integrating the nudges
 };
 
 // WebXR reference spaces are x right, y up, z toward the viewer, so -z is
@@ -408,8 +414,12 @@ struct Input
     bool button_a{false};        // A: the rotation lock
     double stick_y{0.0};         // the stick, -1 pushed away (up) to +1 pulled back: the speed
     bool button_b{false};        // B: fine mode
+    double stick_x{0.0};         // the stick, -1 left to +1 right: the elbow
     bool left_present{false};    // the page sees a left controller
-    double left_x{0.0};          // its stick, -1 left to +1 right: the elbow
+    double left_x{0.0};          // its stick, -1 left to +1 right: the tool's twist
+    double left_y{0.0};          // -1 pushed away (up) to +1 pulled back: the tool's height
+    bool left_button_y{false};   // Y: EPISODE start / stop
+    bool left_button_x{false};   // X, held: rotation only (the hand turns the tool, never moves it)
     uint32_t seq{0};             // the page's frame counter
     double headset_time_s{NAN};  // when the headset sent the frame, on its own clock
     double arrival_s{NAN};       // when the frame first reached the node, on the node's clock
@@ -477,6 +487,8 @@ struct Command
     // The elbow's swivel rate this tick, rad/s along the arm's self-motion
     // (the node sends it to the controller every tick; 0 = hold the elbow).
     double swivel_rps{0.0};
+    // Y was pressed: the node asks the panel to start or stop an EPISODE.
+    bool episode_toggle{false};
 };
 
 // A last check on a target before it is committed (the node's joint-limit
@@ -560,6 +572,7 @@ public:
                           cfg_.speed_min_mps, cfg_.speed_max_mps);
     }
     bool fine() const { return fine_; }
+    bool position_locked() const { return pos_locked_; }
     const tf2::Transform &last_published() const { return last_; }
 
 private:
@@ -590,11 +603,29 @@ private:
             last_seq_ = in.seq;
             has_seq_ = true;
         }
-        const std::string bad = input_fault(in, new_frame);
+        const std::string frame_bad = frame_fault(in, new_frame);
+        const std::string bad = frame_bad.empty() ? hand_fault(in, new_frame) : frame_bad;
         if (!bad.empty()) {
             const bool engaged = mode_ == Mode::kEngaged;
+            const bool elbow_rest = elbow_release_required_;
+            const bool nudge_rest = nudge_release_required_;
             drop_clutch();
-            return engaged ? hold(measured_ee, bad, true) : none(bad, true);
+            Command c = engaged ? hold(measured_ee, bad, true) : none(bad, true);
+            if (frame_bad.empty()) {
+                // Only the right controller is at fault: the hand no longer
+                // drives, but the frame is fresh, so the elbow and the left
+                // stick still answer.
+                elbow_release_required_ = elbow_rest;
+                nudge_release_required_ = nudge_rest;
+                if (mode_ == Mode::kReady) {
+                    const Nudge n = nudge(in);
+                    if (!engaged && n.active()) {
+                        c = nudge_ready(n, measured_ee, veto, bad);
+                    }
+                    c.swivel_rps = elbow(in, false);
+                }
+            }
+            return c;
         }
 
         // The grip, with hysteresis. A press is the grip going down, or the
@@ -637,10 +668,12 @@ private:
         }
         // The stick: past stick_engage up (WebXR's -y) or down is a flick,
         // and the next one counts once it is back inside stick_release.
+        // Only while the push is mostly up or down: sideways is the elbow's.
+        const bool y_axis = std::abs(in.stick_y) > std::abs(in.stick_x);
         int stick = stick_dir_;
-        if (in.stick_y <= -cfg_.stick_engage) {
+        if (y_axis && in.stick_y <= -cfg_.stick_engage) {
             stick = 1;
-        } else if (in.stick_y >= cfg_.stick_engage) {
+        } else if (y_axis && in.stick_y >= cfg_.stick_engage) {
             stick = -1;
         } else if (std::abs(in.stick_y) <= cfg_.stick_release) {
             stick = 0;
@@ -654,6 +687,11 @@ private:
         b_down_ = in.button_b;
         if (!in.button_b) {
             b_release_required_ = false;
+        }
+        const bool y_press = in.left_button_y && !y_down_;
+        y_down_ = in.left_button_y;
+        if (!in.left_button_y) {
+            y_release_required_ = false;
         }
         if (mode_ == Mode::kCalibrateX || mode_ == Mode::kCalibrateY) {
             return calibrate(in, armed, release);
@@ -692,10 +730,31 @@ private:
                 engage(in);  // re-anchor: the scale changes from here, no jump
             }
         }
+        // X held: rotation only. Each change re-anchors, so nothing jumps.
+        const bool x_held = in.left_present && in.left_button_x;
+        if (x_held != pos_locked_) {
+            pos_locked_ = x_held;
+            if (mode_ == Mode::kEngaged) {
+                engage(in);
+            }
+        }
+        // The left stick's nudge: in ENGAGED it moves the anchor, so it adds
+        // to the hand's motion; in READY it moves the held pose itself.
+        const Nudge n = nudge(in);
+        if (mode_ == Mode::kEngaged && n.active()) {
+            anchor_.setOrigin(anchor_.getOrigin() + tf2::Vector3(0.0, 0.0, n.dz));
+            anchor_.setRotation(
+                (anchor_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
+                    .normalized());
+        }
         Command c = drive(in, measured_ee, veto, armed, press, squeezed);
+        if (c.act == Command::Act::kNone && !c.fault && mode_ == Mode::kReady && n.active()) {
+            c = nudge_ready(n, measured_ee, veto, {});
+        }
         c.gripper = hand;
         c.speed_mps = speed;
-        c.swivel_rps = swivel(in, c.fault);
+        c.swivel_rps = elbow(in, c.fault);
+        c.episode_toggle = y_press && !y_release_required_;
         if (c.event == Command::Event::kNone) {
             c.event = lock_event;
         }
@@ -708,23 +767,119 @@ private:
         return c;
     }
 
-    // The left stick's swivel rate, in READY and ENGAGED. Zero on a faulty
-    // frame, and after a fault until the stick has been back at rest, so a
-    // stick held through a stall never swings the elbow when frames return.
-    double swivel(const Input &in, bool fault)
+    // An analog stick axis past the deadband, rescaled to [-1, 1]; 0 inside.
+    double past_deadband(double v) const
+    {
+        const double mag = std::min(1.0, std::abs(v));
+        if (!(mag > cfg_.stick_deadband)) {
+            return 0.0;
+        }
+        const double u = (mag - cfg_.stick_deadband) / (1.0 - cfg_.stick_deadband);
+        return v > 0.0 ? u : -u;
+    }
+
+    // The right stick's elbow rate, while the push is mostly sideways. Zero
+    // on a faulty frame, and after a fault until the stick has been back at
+    // rest, so a stick held through a stall never swings the elbow.
+    double elbow(const Input &in, bool fault)
+    {
+        const double x = std::isfinite(in.stick_x) ? in.stick_x : 0.0;
+        const double y = std::isfinite(in.stick_y) ? in.stick_y : 0.0;
+        if (std::abs(x) <= cfg_.stick_deadband) {
+            elbow_release_required_ = false;
+        }
+        const double u = std::abs(x) > std::abs(y) ? past_deadband(x) : 0.0;
+        if (u == 0.0 || fault || elbow_release_required_) {
+            return 0.0;
+        }
+        return u * cfg_.swivel_max_rps;
+    }
+
+    struct Nudge
+    {
+        double dz{0.0};      // m this tick, along the base's z
+        double dtheta{0.0};  // rad this tick, about the tool's own z
+        bool active() const { return dz != 0.0 || dtheta != 0.0; }
+    };
+
+    // The left stick this tick: height from y (up is WebXR's -y), twist from
+    // x, each past the deadband. Nothing after a frame fault until the stick
+    // has been back at rest.
+    Nudge nudge(const Input &in)
     {
         const double x = in.left_present && std::isfinite(in.left_x) ? in.left_x : 0.0;
-        const double mag = std::min(1.0, std::abs(x));
-        if (mag <= cfg_.swivel_deadband) {
-            left_release_required_ = false;
-            return 0.0;
+        const double y = in.left_present && std::isfinite(in.left_y) ? in.left_y : 0.0;
+        const double ux = past_deadband(x);
+        const double uy = past_deadband(y);
+        if (ux == 0.0 && uy == 0.0) {
+            nudge_release_required_ = false;
+            return {};
         }
-        if (fault || left_release_required_) {
-            return 0.0;
+        if (nudge_release_required_) {
+            return {};
         }
-        const double rate =
-            cfg_.swivel_max_rps * (mag - cfg_.swivel_deadband) / (1.0 - cfg_.swivel_deadband);
-        return x > 0.0 ? rate : -rate;
+        return {-uy * cfg_.nudge_max_mps * cfg_.tick_s, ux * cfg_.twist_max_rps * cfg_.tick_s};
+    }
+
+    // The target with every limit applied: the box and the floor, the lead
+    // cap, the tilt-and-twist box around START's orientation, the rotation
+    // lead. `cut` names each that cut; boxed and boxed_q are before the leads.
+    struct Limited
+    {
+        tf2::Transform eq;
+        tf2::Vector3 boxed;
+        tf2::Quaternion boxed_q;
+        std::string cut;
+    };
+
+    Limited limit(const tf2::Vector3 &want, const tf2::Quaternion &want_q,
+                  const tf2::Transform &measured_ee) const
+    {
+        Limited l;
+        std::string box_why, lead_why, tilt_why, turn_why;
+        l.boxed = box_target(want, cfg_, &box_why);
+        const tf2::Vector3 p = lead_target(l.boxed, measured_ee.getOrigin(), cfg_, &lead_why);
+        l.boxed_q = box_rotation(want_q, start_rot_, cfg_, &tilt_why);
+        const tf2::Quaternion q =
+            lead_rotation(l.boxed_q, measured_ee.getRotation(), cfg_, &turn_why);
+        for (const std::string *part : {&box_why, &lead_why, &tilt_why, &turn_why}) {
+            if (!part->empty()) {
+                l.cut += (l.cut.empty() ? "" : ", ") + *part;
+            }
+        }
+        l.eq = tf2::Transform(q, p);
+        return l;
+    }
+
+    // READY, the grip released: the left stick moves the held pose itself,
+    // through the same limits and the joint-limit veto. `fault_why`, when the
+    // right controller is at fault meanwhile, rides along as the fault.
+    Command nudge_ready(const Nudge &n, const tf2::Transform &measured_ee, const Veto &veto,
+                        const std::string &fault_why)
+    {
+        const tf2::Vector3 want = last_.getOrigin() + tf2::Vector3(0.0, 0.0, n.dz);
+        const tf2::Quaternion want_q =
+            (last_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
+                .normalized();
+        const Limited l = limit(want, want_q, measured_ee);
+        if (!finite_pose(l.eq)) {
+            return hold(measured_ee, "the target pose is not finite", true);
+        }
+        if (veto) {
+            const std::string no = veto(l.eq);
+            if (!no.empty()) {
+                Command c = vetoed_ ? none(no, true) : hold(measured_ee, no, true);
+                vetoed_ = true;
+                return c;
+            }
+        }
+        vetoed_ = false;
+        last_ = l.eq;
+        const bool fault = !fault_why.empty();
+        Command c{Command::Act::kPublish, l.eq, fault ? fault_why : l.cut, fault,
+                  Command::Event::kNone};
+        c.target_raw = tf2::Transform(want_q, want);
+        return c;
     }
 
     // READY and ENGAGED: the clutch, then the target.
@@ -758,7 +913,9 @@ private:
                 break;
         }
         const double scale = fine_ ? cfg_.fine_scale : cfg_.scale;
-        const tf2::Vector3 want = anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
+        const tf2::Vector3 want = pos_locked_
+                                      ? anchor_.getOrigin()  // X held: the hand only turns the tool
+                                      : anchor_.getOrigin() + rot_ * (in.grip_xr - hand0_) * scale;
         // The hand's turn since the press, about the base's axes, scaled.
         tf2::Quaternion turn(0.0, 0.0, 0.0, 1.0);
         if (!rot_locked_) {
@@ -770,19 +927,11 @@ private:
         if (finite_vec(want) && std::isfinite(want_q.w())) {
             raw = tf2::Transform(want_q, want);
         }
-        std::string box_why, lead_why, tilt_why, turn_why;
-        const tf2::Vector3 boxed = box_target(want, cfg_, &box_why);
-        const tf2::Vector3 p = lead_target(boxed, measured_ee.getOrigin(), cfg_, &lead_why);
-        const tf2::Quaternion boxed_q = box_rotation(want_q, start_rot_, cfg_, &tilt_why);
-        const tf2::Quaternion q =
-            lead_rotation(boxed_q, measured_ee.getRotation(), cfg_, &turn_why);
-        std::string cut;
-        for (const std::string *part : {&box_why, &lead_why, &tilt_why, &turn_why}) {
-            if (!part->empty()) {
-                cut += (cut.empty() ? "" : ", ") + *part;
-            }
-        }
-        const tf2::Transform eq(q, p);
+        const Limited l = limit(want, want_q, measured_ee);
+        const tf2::Transform &eq = l.eq;
+        const tf2::Vector3 &boxed = l.boxed;
+        const tf2::Quaternion &boxed_q = l.boxed_q;
+        const std::string &cut = l.cut;
         if (!finite_pose(eq)) {
             drop_clutch();
             return hold(measured_ee, "the target pose is not finite", true);
@@ -820,7 +969,7 @@ private:
         } else {
             in_fault_ = false;
         }
-        const bool clamped = c.act == Command::Act::kPublish && !c.reason.empty();
+        const bool clamped = c.act == Command::Act::kPublish && !c.fault && !c.reason.empty();
         if (clamped != clamped_ && c.event == Command::Event::kNone) {
             c.event = clamped ? Command::Event::kClampOn : Command::Event::kClampOff;
         }
@@ -831,7 +980,11 @@ private:
     // Empty if this frame may drive the arm, otherwise why not. Judged
     // per new frame: a repeated frame (the node ticks faster than the
     // headset sends) carries no new motion, and only its age grows.
-    std::string input_fault(const Input &in, bool new_frame)
+    // Faults of the frame itself, judged per new frame: whether it may count
+    // at all. The elbow needs only these to pass; the arm needs hand_fault's
+    // too. A repeated frame (the node ticks faster than the headset sends)
+    // carries no new motion, and only its age grows.
+    std::string frame_fault(const Input &in, bool new_frame)
     {
         std::string why;
         if (std::isnan(in.age_s)) {
@@ -840,12 +993,6 @@ private:
             why = "headset input stale";
         } else if (!in.visible) {
             why = "the headset is not showing the session - close any system menu";
-        } else if (!in.tracked) {
-            why = "the controller is not tracked - keep it in the headset's view";
-        } else if (!finite_vec(in.grip_xr)) {
-            why = "the controller position is not finite";
-        } else if (!(std::abs(in.grip_q_xr.length() - 1.0) <= 0.1)) {
-            why = "the controller orientation is not a rotation";
         } else if (!std::isfinite(in.headset_time_s) || !std::isfinite(in.arrival_s)) {
             why = "the headset frame has no usable time";
         }
@@ -855,6 +1002,30 @@ private:
         }
         if (new_frame) {
             late_s_ = lateness_.update(in.arrival_s, in.headset_time_s, cfg_.lateness_window_s);
+        }
+        if (!(late_s_ <= cfg_.input_timeout_s)) {
+            return "headset frames arriving " + mm(late_s_) + " ms late";
+        }
+        return {};
+    }
+
+    // Faults of the right controller: it must be tracked, finite, and move
+    // no faster than a hand can (else a tracking glitch, which faults once).
+    std::string hand_fault(const Input &in, bool new_frame)
+    {
+        std::string why;
+        if (!in.tracked) {
+            why = "the controller is not tracked - keep it in the headset's view";
+        } else if (!finite_vec(in.grip_xr)) {
+            why = "the controller position is not finite";
+        } else if (!(std::abs(in.grip_q_xr.length() - 1.0) <= 0.1)) {
+            why = "the controller orientation is not a rotation";
+        }
+        if (!why.empty()) {
+            has_prev_ = false;
+            return why;
+        }
+        if (new_frame) {
             const tf2::Vector3 step = in.grip_xr - prev_grip_;
             const double dt = std::max(0.0, in.headset_time_s - prev_time_);
             const bool jumped = has_prev_ && !(step.length() <= cfg_.max_hand_speed_mps * dt +
@@ -876,9 +1047,6 @@ private:
             prev_q_ = q;
             prev_time_ = in.headset_time_s;
             has_prev_ = true;
-        }
-        if (why.empty() && !(late_s_ <= cfg_.input_timeout_s)) {
-            why = "headset frames arriving " + mm(late_s_) + " ms late";
         }
         return why;
     }
@@ -923,7 +1091,9 @@ private:
         a_release_required_ = true;
         stick_release_required_ = true;
         b_release_required_ = true;
-        left_release_required_ = true;
+        elbow_release_required_ = true;
+        nudge_release_required_ = true;
+        y_release_required_ = true;
         dragging_ = false;
         vetoed_ = false;
     }
@@ -1032,8 +1202,13 @@ private:
     bool fine_{false};
     bool b_down_{false};
     bool b_release_required_{false};
-    // The left stick (the elbow): a fault asks for it at rest first.
-    bool left_release_required_{false};
+    // The sticks' analog moves and the left buttons: a fault asks for each at
+    // rest first. X held locks the position (rotation only).
+    bool elbow_release_required_{false};
+    bool nudge_release_required_{false};
+    bool y_down_{false};
+    bool y_release_required_{false};
+    bool pos_locked_{false};
 };
 
 }  // namespace teleop_law

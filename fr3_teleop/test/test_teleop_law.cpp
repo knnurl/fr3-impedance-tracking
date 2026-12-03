@@ -74,8 +74,12 @@ struct Feed
     bool a{false};
     double stick{0.0};  // -1 up, +1 down, as WebXR
     bool b{false};
-    bool left{true};     // a left controller in view
-    double left_x{0.0};  // its stick
+    double stick_x{0.0};  // the right stick, sideways: the elbow
+    bool left{true};      // a left controller in view
+    double left_x{0.0};   // its stick: x the twist, y the height
+    double left_y{0.0};
+    bool x{false};  // X held: rotation only
+    bool y{false};  // Y: EPISODE
     Input last;
 
     void grip(bool on)
@@ -98,8 +102,12 @@ struct Feed
         last.button_a = a;
         last.stick_y = stick;
         last.button_b = b;
+        last.stick_x = stick_x;
         last.left_present = left;
         last.left_x = left_x;
+        last.left_y = left_y;
+        last.left_button_x = x;
+        last.left_button_y = y;
         last.tracked = tracked;
         last.visible = visible;
         last.squeeze = squeeze;
@@ -1784,16 +1792,16 @@ TEST(FineMode, StartsOffEverySessionAndIgnoresAPressHeldThroughAFault)
     EXPECT_FALSE(next.fine());
 }
 
-// --- the elbow, on the left stick ---------------------------------------------------
+// --- the elbow, on the right stick's x -------------------------------------------
 
-TEST(Swivel, TheLeftStickMapsPastTheDeadbandToARate)
+TEST(Swivel, TheRightStickSidewaysMapsPastTheDeadbandToARate)
 {
     Feed f;
     Session s = start(f);
     engaged(s, f);
     for (const auto &[x, want] : std::vector<std::pair<double, double>>{
              {0.0, 0.0}, {0.2, 0.0}, {-0.15, 0.0}, {0.6, 0.15}, {1.0, 0.3}, {-1.0, -0.3}}) {
-        f.left_x = x;
+        f.stick_x = x;
         EXPECT_NEAR(tick(s, f).swivel_rps, want, 1e-12) << x;
     }
 }
@@ -1802,7 +1810,7 @@ TEST(Swivel, InReadyAndEngagedButNotWhileCalibrating)
 {
     Feed f;
     Session s = start(f);
-    f.left_x = 1.0;
+    f.stick_x = 1.0;
     EXPECT_EQ(tick(s, f).swivel_rps, 0.0);
     calibrate(s, f, 0.0);  // READY, the stick still over
     EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
@@ -1817,23 +1825,209 @@ TEST(Swivel, NothingOnAFaultNorFromAStickHeldThroughOne)
     Feed f;
     Session s = start(f);
     engaged(s, f);
-    f.left_x = 1.0;
+    f.stick_x = 1.0;
     EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
     EXPECT_EQ(s.tick(f.stall(1.0), kArm).swivel_rps, 0.0);  // stale input
     f.grip(false);
     EXPECT_EQ(tick(s, f).swivel_rps, 0.0);  // fresh again, the stick still over
-    f.left_x = 0.0;
+    f.stick_x = 0.0;
     tick(s, f);
-    f.left_x = 1.0;
+    f.stick_x = 1.0;
     EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);  // back at rest first, then it counts
 }
 
-TEST(Swivel, NoLeftControllerNoRate)
+TEST(Swivel, TheRightSticksTwoAxesNeverBothAct)
 {
     Feed f;
     Session s = start(f);
     engaged(s, f);
-    f.left = false;
-    f.left_x = 1.0;  // a stale value from a controller no longer there
+    f.stick_x = 0.8;  // mostly up: the speed's axis, not the elbow's
+    f.stick = -0.9;
+    Command c = tick(s, f);
+    EXPECT_EQ(c.swivel_rps, 0.0);
+    EXPECT_TRUE(c.speed_mps.has_value());
+    f.stick_x = 0.0;
+    f.stick = 0.0;
+    tick(s, f);
+    f.stick_x = 0.95;  // mostly sideways: the elbow's, not a speed flick
+    f.stick = -0.75;
+    c = tick(s, f);
+    EXPECT_GT(c.swivel_rps, 0.0);
+    EXPECT_FALSE(c.speed_mps.has_value());
+}
+
+TEST(Swivel, TheElbowAnswersWhileOnlyTheRightControllerIsLost)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.stick_x = 1.0;
+    f.tracked = false;  // the right controller out of view: the arm holds
+    Command c = tick(s, f);
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_NEAR(c.swivel_rps, 0.3, 1e-12);  // but the elbow still swings
+    c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kNone);
+    EXPECT_NEAR(c.swivel_rps, 0.3, 1e-12);
+    f.tracked = true;  // back in view, the stick held throughout: no rest needed
+    EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
+}
+
+TEST(Swivel, ATrackingGlitchHoldsTheArmButNotTheElbow)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.stick_x = -1.0;
+    f.hand = f.hand + tf2::Vector3(0.5, 0.0, 0.0);  // half a metre in one frame
+    const Command c = tick(s, f);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("jumped"), std::string::npos);
+    EXPECT_NEAR(c.swivel_rps, -0.3, 1e-12);
+}
+
+TEST(Swivel, AHiddenSessionStopsTheElbowToo)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.stick_x = 1.0;
+    f.visible = false;  // a system menu: the frame itself is not to be trusted
     EXPECT_EQ(tick(s, f).swivel_rps, 0.0);
+    f.visible = true;
+    EXPECT_EQ(tick(s, f).swivel_rps, 0.0);  // and the stick must rest first
+    f.stick_x = 0.0;
+    tick(s, f);
+    f.stick_x = 1.0;
+    EXPECT_NEAR(tick(s, f).swivel_rps, 0.3, 1e-12);
+}
+
+// --- the left stick: height and twist, grip held or not ------------------------------
+
+TEST(Nudge, WithTheGripReleasedTheLeftStickMovesTheHeldPoseItself)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);  // READY: the grip released
+    f.left_y = -1.0;       // pushed away: up
+    tf2::Vector3 p = kArm.getOrigin();
+    for (int i = 0; i < 50; ++i) {  // 0.5 s at 0.02 m/s
+        const Command c = tick(s, f);
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+        p = c.eq.getOrigin();
+    }
+    EXPECT_NEAR(p.z() - kArm.getOrigin().z(), 0.010, 1e-9);
+    EXPECT_NEAR(p.x(), kArm.getOrigin().x(), 1e-9);
+    f.left_y = 0.0;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // at rest: holds where it went
+}
+
+TEST(Nudge, TheTwistTurnsTheToolAboutItsOwnZ)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.left_x = 1.0;
+    Command c;
+    for (int i = 0; i < 20; ++i) {  // 0.2 s at 0.3 rad/s = 0.06 rad
+        c = tick(s, f);
+    }
+    const tf2::Quaternion d = kArm.getRotation().inverse() * c.eq.getRotation();
+    EXPECT_NEAR(d.getAngle(), 0.06, 1e-9);
+    EXPECT_NEAR(std::abs(d.getAxis().z()), 1.0, 1e-9);  // about the tool's z
+    expect_near(c.eq.getOrigin(), kArm.getOrigin(), 1e-9);
+}
+
+TEST(Nudge, WhileDrivingItAddsToTheHandsMotion)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.left_y = 1.0;  // pulled back: down
+    Command c;
+    for (int i = 0; i < 50; ++i) {
+        c = tick(s, f);
+    }
+    EXPECT_NEAR(c.eq.getOrigin().z() - kArm.getOrigin().z(), -0.010, 1e-9);
+    f.left_y = 0.0;
+    c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.0, 0.0)));
+    EXPECT_NEAR(c.eq.getOrigin().x() - kArm.getOrigin().x(), 0.040, 1e-6);  // the hand still drives
+    EXPECT_NEAR(c.eq.getOrigin().z() - kArm.getOrigin().z(), -0.010, 1e-6);  // and the nudge stays
+}
+
+TEST(Nudge, NotWhileCalibratingNorAfterAStaleFrameUntilTheStickRests)
+{
+    Feed f;
+    Session s = start(f);
+    f.left_y = -1.0;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // calibrating: nothing moves
+    calibrate(s, f, 0.0);
+    f.left_y = -1.0;
+    s.tick(f.stall(1.0), kArm);
+    EXPECT_EQ(tick(s, f).act, Command::Act::kNone);  // fresh again, the stick still over
+    f.left_y = 0.0;
+    tick(s, f);
+    f.left_y = -1.0;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}
+
+TEST(Nudge, StaysInTheBox)
+{
+    Config cfg;
+    cfg.box_z_max = kArm.getOrigin().z() + 0.003;
+    Feed f;
+    Session s = start(f, cfg);
+    calibrate(s, f, 0.0);
+    f.left_y = -1.0;
+    Command c;
+    for (int i = 0; i < 100; ++i) {
+        c = tick(s, f);
+    }
+    EXPECT_NEAR(c.eq.getOrigin().z(), cfg.box_z_max, 1e-9);
+    EXPECT_FALSE(c.reason.empty());  // cut, and said so
+}
+
+// --- X held: rotation only; Y: EPISODE ----------------------------------------------
+
+TEST(PositionLock, XHeldTheHandOnlyTurnsTheTool)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.x = true;
+    Command c = tick(s, f);
+    EXPECT_TRUE(s.position_locked());
+    const tf2::Vector3 held = c.eq.getOrigin();
+    c = walk(s, f, f.hand + xr_from_base(0.0, tf2::Vector3(0.08, 0.05, 0.04)));
+    expect_near(c.eq.getOrigin(), held, 1e-9);  // the hand moved, the tool did not
+    f.q = tf2::Quaternion(tf2::Vector3(0.0, 1.0, 0.0), 0.2) * f.q;  // the hand turns
+    c = tick(s, f);
+    EXPECT_GT(kArm.getRotation().angleShortestPath(c.eq.getRotation()), 0.1);
+    f.x = false;  // released: translation again, from here, no jump
+    c = tick(s, f);
+    expect_near(c.eq.getOrigin(), held, 1e-9);
+    EXPECT_FALSE(s.position_locked());
+}
+
+TEST(Episode, YAsksOncePerPressAndNotFromAPressHeldThroughAFault)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.y = true;
+    EXPECT_TRUE(tick(s, f).episode_toggle);
+    EXPECT_FALSE(tick(s, f).episode_toggle);  // held: once
+    f.y = false;
+    tick(s, f);
+    f.grip(true);
+    tick(s, f);
+    f.y = true;
+    s.tick(f.stall(1.0), kArm);  // stale, Y going down
+    f.grip(false);
+    EXPECT_FALSE(tick(s, f).episode_toggle);
+    f.y = false;
+    tick(s, f);
+    f.y = true;
+    EXPECT_TRUE(tick(s, f).episode_toggle);  // a fresh press counts
 }

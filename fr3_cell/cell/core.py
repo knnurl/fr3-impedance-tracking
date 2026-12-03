@@ -184,6 +184,7 @@ TELEOP_STOP_SRV = f'/{TELEOP_NODE}/stop_teleop'
 TELEOP_PARAMS_SRV = f'/{TELEOP_NODE}/set_parameters_atomically'
 TELEOP_STATUS_TOPIC = f'/{TELEOP_NODE}/status'
 TELEOP_FEEDBACK_TOPIC = f'/{TELEOP_NODE}/feedback'
+TELEOP_EPISODE_TOPIC = f'/{TELEOP_NODE}/episode_toggle'   # Y on the headset: EPISODE
 TELEOP_TARGET_RAW_TOPIC = f'/{TELEOP_NODE}/target_raw'   # the hand's ask, before the limits
 TELEOP_INPUT_TOPIC = '/teleop_bridge/xr_input'
 TELEOP_LINK_TOPIC = '/teleop_bridge/link'
