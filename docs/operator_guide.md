@@ -207,7 +207,14 @@ Things to know:
   pivot, which sits on the tool's axis the drawer's *A-hold pivot* (mm)
   ahead of the TCP, 0 for the TCP itself. A new pivot counts from the next
   grip release. The tool's turn is not boxed: it turns until a joint nears
-  its limit, where the arm holds and the right controller buzzes. The **trigger**
+  its limit, where the arm holds and the right controller buzzes. The arm
+  never presses into anything harder than the drawer's **push cap** (15 N,
+  always on by default): push the hand further and the arm stays at that
+  force. The right controller buzzes steadily while the arm presses, harder
+  as it nears the cap. With the drawer's **force stop** on, a harder push
+  while driving (a bump, the elbow touching something) holds the arm as a
+  fault: release the grip, then squeeze again. The cap limits a steady
+  press, not an impact: go slowly (fine mode) near objects. The **trigger**
   closes the gripper on whatever is between the fingers, and the next press
   opens it; STOP NOW never opens it. Flick the **right stick** up for a
   faster arm and down for a slower one (0.025 to 0.30 m/s, 0.10 at every
@@ -241,11 +248,14 @@ Things to know:
   is read only: every control stays on the panel. A camera that is missing
   says why over its tile. `zed:=false` leaves the ZED out (for example while
   the ACT recorder uses it).
-- **The settings drawer** has the target and safety values, the workspace
-  box, the robot-state gate checkbox (ON at every launch), step sizes, TRACK
-  entry and marker-loss policy, GRIP cube size and force, numeric gains
-  (pending until APPLY), TEACH buttons, the calibration, the camera, and in
-  mock mode the fault injection. Its values are saved on every change to
+- **The settings drawer** is grouped by what each setting acts on: SAFETY
+  (the robot-state gate checkbox, ON at every launch, and the workspace
+  box), POSITION MOVES (ALIGN's standoff, tolerance, in-plane and Z floor,
+  step sizes, TEACH buttons), TRACK (entry and marker-loss policy), GRIP
+  (cube size and force), TELEOP (allowed, the A-hold pivot, and FORCE: the
+  push cap, always, in fine mode or A held only, or off, and the force
+  stop; both live during TELEOP), CONTROLLER (numeric gains, pending until
+  APPLY), CAMERA + CALIBRATION, and in mock mode the fault injection. Its values are saved on every change to
   `~/.config/fr3_cell/settings.yaml` (`settings_mock.yaml` for the mock);
   delete the file to reset. The speed sliders and the gate are never
   restored: they start at their safe defaults.
@@ -415,6 +425,6 @@ ros2 launch fr3_cell fr3_cell.launch.py mock:=true
 
 The mock cell fakes the robot state, the controller manager, MoveIt, the
 impedance controller's parameters, the vision topics and a tracking node,
-on DDS domain 88 over loopback. The drawer's **MOCK FAULTS** group injects
+on DDS domain 88 over loopback. The drawer's **MOCK** section injects
 faults (reflex, driver down, stale vision, lost marker, pose jump, RT dip,
 user stop, push, MoveIt down) so you can see how the panel reacts.

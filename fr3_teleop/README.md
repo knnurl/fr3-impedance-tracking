@@ -111,7 +111,9 @@ to the DOM, the socket and WebXR.
   the bridge, round trip and one-way estimate, rejected frames. These are the
   numbers M1 asks for.
 - **Feedback to the hand:** `teleop_node`'s `~/feedback` events go to the
-  page, which plays them on the controller.
+  page, which plays them on the controller, and its `~/haptic` level goes
+  as `{"type": "contact", "level": 0-1}`: a steady buzz on the right
+  controller, harder the harder the arm presses, never over an event.
 - **Loopback by default** (`host` 127.0.0.1) and **one page at a time**: a
   newer page replaces the old one, which is told and closed. Any other `host`
   logs a warning: anyone who can reach it can feed the teleop node.
@@ -205,6 +207,24 @@ the handler also takes the extra argument that versions before 10.1 pass.
   `teleop_max_twist_rad`; dropped from the mapping; the cell sets both to pi,
   which is no box), then to 15 deg from the wrist (`teleop_max_lead_rad`;
   kept). The joint-limit guard is what stops a large turn.
+- **Caps the push** (`teleop_max_push_n`, 15 N; 0 = off): the target is
+  pulled back toward the arm until the controller's spring force there,
+  |K (target - arm)| on the target's tool axes, is at most the cap, so the
+  arm never presses into anything harder than that however far the hand
+  goes. K is the stiffness in force, the A-hold's from the moment it is
+  asked until the controller confirms the soft one. The cut is kept in the
+  mapping, as the lead cut is. `teleop_push_fine_only` limits it to fine
+  mode and A held. The cap bounds a steady press, not an impact: that is
+  set by how fast the arm arrives.
+- **Feels and guards the contact force:** the robot's estimate of the
+  external force (`o_f_ext_hat_k`, the arm's push on the world), low-passed
+  at 10 Hz and zeroed at START and after each gripper result. `~/haptic`
+  carries 0 to 1 (from `teleop_haptic_from_n`, 5 N, to the cap) at 20 Hz
+  while there is any. With `teleop_force_stop_n` set (0 = off; 10-38 N),
+  a force over it while driving (ENGAGED or a nudge) holds the arm and
+  drops the clutch as a fault: an impact, or a link touching something.
+  In READY with nothing driven it stays quiet. The four force parameters
+  are live: the panel's drawer changes them mid-session.
 - **Stops by itself** and restores the gains on buzz, when the controller
   leaves ACTIVE, and on shutdown. If TRACK or a grip sequence starts during
   a session (from the command line; the panel prevents it), it stops at
@@ -222,7 +242,8 @@ the handler also takes the extra argument that versions before 10.1 pass.
   closed on nothing (under 3 mm), open, failed.
 - **`~/feedback`** carries each event for the operator's hand, and
   **`~/status`** carries the state for the panel (with `lead_mm`,
-  `rot_lead_deg`, `rotation` on or locked, `gripper` and `width_mm`).
+  `rot_lead_deg`, `rotation` on or locked, `gripper` and `width_mm`,
+  `force_n`, and `push_cap_n`, the cap cutting now).
 - **`~/target_raw`** is where the hand asked the arm to go each tick, before
   the box and the lead cap cut it, published beside the equilibrium while
   engaged. It is for the record only: REC bags it, and `teleop_metrics`
