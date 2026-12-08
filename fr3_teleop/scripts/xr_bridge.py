@@ -53,9 +53,10 @@ import rclpy
 from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 from fr3_teleop.msg import TeleopFeedback, XrInput
-from fr3_teleop_bridge.protocol import FrameError, LinkStats, bye, echo, feedback, hello
+from fr3_teleop_bridge.protocol import FrameError, LinkStats, bye, contact, echo, feedback, hello
 from fr3_teleop_bridge.protocol import parse_frame
 from rclpy.node import Node
+from std_msgs.msg import Float64
 import websockets
 
 FEEDBACK_NAMES = {
@@ -141,9 +142,11 @@ class Bridge(Node):
         self.tls = None                # set by start() when serving https and wss
         feedback_topic = self.declare_parameter(
             'feedback_topic', '/teleop_node/feedback').value
+        haptic_topic = self.declare_parameter('haptic_topic', '/teleop_node/haptic').value
         self.pub = self.create_publisher(XrInput, '~/xr_input', 10)
         self.link_pub = self.create_publisher(DiagnosticStatus, '~/link', 10)
         self.create_subscription(TeleopFeedback, feedback_topic, self._feedback, 10)
+        self.create_subscription(Float64, haptic_topic, self._haptic, 1)
         self.create_timer(1.0, self._report)
         library = logging.getLogger('websockets')
         library.addHandler(OneLineToRos(self.get_logger()))
@@ -259,6 +262,12 @@ class Bridge(Node):
             return
         text = feedback(msg.event, FEEDBACK_NAMES.get(msg.event, 'UNKNOWN'), msg.reason)
         asyncio.run_coroutine_threadsafe(self._send(ws, text), self.loop)
+
+    def _haptic(self, msg):
+        ws = self.client
+        if ws is None or self.loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._send(ws, contact(msg.data)), self.loop)
 
     # ── the link's numbers ──────────────────────────────────────────────
 

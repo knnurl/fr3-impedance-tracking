@@ -218,6 +218,11 @@
           throw new Error('feedback without a name');
         }
         return {type: 'feedback', event: m.event, name: m.name, reason: String(m.reason || '')};
+      case 'contact':
+        if (typeof m.level !== 'number' || !Number.isFinite(m.level)) {
+          throw new Error('contact without a level');
+        }
+        return {type: 'contact', level: Math.min(1, Math.max(0, m.level))};
       case 'bye':
         return {type: 'bye', reason: String(m.reason || '')};
       default:
@@ -266,6 +271,26 @@
       at += onMs + offMs;
     }
     return out;
+  }
+
+  // How long a pattern plays, ms: contact vibration waits until it is over.
+  function patternMs(name) {
+    const steps = HAPTICS[name] || [];
+    return steps.reduce((ms, [, onMs, offMs]) => ms + onMs + offMs, 0);
+  }
+
+  // Contact: how hard the arm presses, 0 to 1, felt as a steady buzz. The
+  // bridge sends it at 20 Hz, so each pulse outlasts the gap to the next and
+  // the buzz is continuous; it fades within CONTACT_PULSE_MS of the last.
+  // The lightest contact starts at CONTACT_FLOOR, so the onset is felt.
+  const CONTACT_PULSE_MS = 70;
+  const CONTACT_FLOOR = 0.2;
+  function contactPulse(level) {
+    if (!(level > 0)) {
+      return null;
+    }
+    return {intensity: CONTACT_FLOOR + (1 - CONTACT_FLOOR) * Math.min(1, level),
+      durationMs: CONTACT_PULSE_MS};
   }
 
   // How each event reads on the screen and in the headset's colour.
@@ -359,6 +384,6 @@
   return {
     PROTOCOL_VERSION, BUTTON_SQUEEZE, MAX_BUTTONS, MAX_AXES, SQUEEZE_ENGAGE, SQUEEZE_RELEASE,
     HAPTICS, buildFrame, PressCounter, RttTracker, RateMeter, Backoff, parseServerMessage,
-    schedule, describeEvent, summarize,
+    schedule, patternMs, contactPulse, describeEvent, summarize,
   };
 });

@@ -80,6 +80,7 @@ from fr3_teleop.msg import TeleopFeedback, XrInput  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy  # noqa: E402
+from std_msgs.msg import Float64  # noqa: E402
 import websockets  # noqa: E402
 
 
@@ -111,6 +112,7 @@ class Watcher(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(DiagnosticStatus, '/teleop_node/status', self._teleop, latched)
         self.feedback = self.create_publisher(TeleopFeedback, '/teleop_node/feedback', 10)
+        self.haptic = self.create_publisher(Float64, '/teleop_node/haptic', 1)
 
     def _input(self, m):
         with self.lock:
@@ -220,6 +222,12 @@ async def run_checks(check, w, ws_port, http_port, page_text):
         check('teleop feedback reaches the page',
               fb == [{'type': 'feedback', 'event': 5, 'name': 'ENGAGED', 'reason': 'go'}],
               str(fb))
+        echoes.clear()
+        w.haptic.publish(Float64(data=0.4))
+        await asyncio.sleep(0.5)
+        felt = [e for e in echoes if e.get('type') == 'contact']
+        check('the contact level reaches the page', felt == [{'type': 'contact', 'level': 0.4}],
+              str(felt))
 
         # A second page takes over; the first is told and closed.
         async with websockets.connect(url) as ws2:

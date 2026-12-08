@@ -66,6 +66,7 @@
   let retryTimer = null;
   let xr = null;            // the running session and what it needs
   let hapticTimers = [];
+  let patternUntil = 0;   // performance.now() when the playing event pattern ends
 
   // ── the bridge ─────────────────────────────────────────────────────────
 
@@ -126,6 +127,9 @@
     } else if (m.type === 'feedback') {
       state.event = P.describeEvent(m.name, m.reason);
       vibrate(m.name);
+    } else if (m.type === 'contact') {
+      feel(m.level);
+      return;   // 20 Hz: nothing on the screen changes
     }
     render();
   }
@@ -275,12 +279,11 @@
 
   // ── vibration ──────────────────────────────────────────────────────────
 
-  function vibrate(name) {
-    hapticTimers.forEach(clearTimeout);   // a new event cuts the old pattern short
-    hapticTimers = [];
+  // The right controller's actuator, as one function of (intensity, ms); null if none.
+  function actuator() {
     const pad = xr && xr.source && xr.source.gamepad;
     if (!pad) {
-      return;
+      return null;
     }
     const pulse = pad.hapticActuators && pad.hapticActuators[0] &&
       pad.hapticActuators[0].pulse ? pad.hapticActuators[0] : null;
@@ -288,15 +291,38 @@
       pad.vibrationActuator : null;
     state.haptics = !!(pulse || rumble);
     if (!state.haptics) {
+      return null;
+    }
+    return (intensity, ms) => {
+      const done = pulse ? pulse.pulse(intensity, ms) :
+        rumble.playEffect('dual-rumble', {duration: ms,
+          strongMagnitude: intensity, weakMagnitude: intensity});
+      Promise.resolve(done).catch((err) => console.warn('vibration failed: ' + err.message));
+    };
+  }
+
+  function vibrate(name) {
+    hapticTimers.forEach(clearTimeout);   // a new event cuts the old pattern short
+    hapticTimers = [];
+    patternUntil = performance.now() + P.patternMs(name);
+    const play = actuator();
+    if (!play) {
       return;
     }
     for (const p of P.schedule(name)) {
-      hapticTimers.push(setTimeout(() => {
-        const done = pulse ? pulse.pulse(p.intensity, p.durationMs) :
-          rumble.playEffect('dual-rumble', {duration: p.durationMs,
-            strongMagnitude: p.intensity, weakMagnitude: p.intensity});
-        Promise.resolve(done).catch((err) => console.warn('vibration failed: ' + err.message));
-      }, p.atMs));
+      hapticTimers.push(setTimeout(() => play(p.intensity, p.durationMs), p.atMs));
+    }
+  }
+
+  // Contact, between event patterns: an event is news, so it is never buzzed over.
+  function feel(level) {
+    const p = P.contactPulse(level);
+    if (!p || performance.now() < patternUntil) {
+      return;
+    }
+    const play = actuator();
+    if (play) {
+      play(p.intensity, p.durationMs);
     }
   }
 

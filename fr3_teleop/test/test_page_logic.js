@@ -155,7 +155,7 @@ test('backoff doubles to its cap and resets', () => {
   assert.strictEqual(b.next(), 250);
 });
 
-test('bridge messages: the four kinds', () => {
+test('bridge messages: the five kinds', () => {
   assert.deepStrictEqual(P.parseServerMessage('{"type":"hello","version":1}'),
     {type: 'hello', version: 1});
   assert.deepStrictEqual(P.parseServerMessage('{"type":"echo","seq":9}'), {type: 'echo', seq: 9});
@@ -164,11 +164,16 @@ test('bridge messages: the four kinds', () => {
     {type: 'feedback', event: 7, name: 'FAULT', reason: 'stale input'});
   assert.deepStrictEqual(P.parseServerMessage('{"type":"bye","reason":"another page"}'),
     {type: 'bye', reason: 'another page'});
+  assert.deepStrictEqual(P.parseServerMessage('{"type":"contact","level":0.4}'),
+    {type: 'contact', level: 0.4});
+  assert.deepStrictEqual(P.parseServerMessage('{"type":"contact","level":3}'),
+    {type: 'contact', level: 1});   // kept in [0, 1]
 });
 
 test('bridge messages: anything else throws', () => {
   for (const bad of ['nope', '[]', 'null', '{"type":"echo"}', '{"type":"hello"}',
-    '{"type":"feedback","event":1}', '{"type":"other"}']) {
+    '{"type":"feedback","event":1}', '{"type":"other"}', '{"type":"contact"}',
+    '{"type":"contact","level":"0.5"}', '{"type":"contact","level":null}']) {
     assert.throws(() => P.parseServerMessage(bad), Error, bad);
   }
 });
@@ -215,6 +220,25 @@ test('pattern schedule: pulses at their times, unknown is silent', () => {
       assert.ok(p.intensity > 0 && p.intensity <= 1 && p.durationMs > 0, n);
     }
   }
+});
+
+test('contact: a steady buzz from a felt floor, silent at 0', () => {
+  assert.strictEqual(P.contactPulse(0), null);
+  assert.strictEqual(P.contactPulse(-1), null);
+  assert.strictEqual(P.contactPulse(NaN), null);
+  const light = P.contactPulse(0.01);
+  const full = P.contactPulse(1);
+  assert.ok(light.intensity >= 0.2 && light.intensity < 0.22, String(light.intensity));
+  assert.strictEqual(full.intensity, 1);
+  assert.ok(P.contactPulse(0.5).intensity > light.intensity);
+  // Each pulse outlasts the bridge's 50 ms gap, so the buzz is continuous.
+  assert.ok(full.durationMs > 50);
+});
+
+test('pattern length: the time contact waits for an event to finish', () => {
+  assert.strictEqual(P.patternMs('STARTED'), 60 + 90 + 60);
+  assert.strictEqual(P.patternMs('CLAMP_OFF'), 0);
+  assert.strictEqual(P.patternMs('NOT_AN_EVENT'), 0);
 });
 
 test('an unknown event still shows its name', () => {

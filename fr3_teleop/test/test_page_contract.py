@@ -21,7 +21,7 @@ import os
 import shutil
 import subprocess
 
-from fr3_teleop_bridge.protocol import bye, echo, feedback, FrameError, hello, parse_frame
+from fr3_teleop_bridge.protocol import bye, contact, echo, feedback, FrameError, hello, parse_frame
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,8 +97,10 @@ def test_a_nan_from_the_controller_is_rejected_not_sent_as_zero():
 
 
 def test_bridge_messages_pass_the_page():
-    msgs = [hello(), echo(41), feedback(7, 'FAULT', 'stale input'), bye('another page connected')]
+    msgs = [hello(), echo(41), feedback(7, 'FAULT', 'stale input'), bye('another page connected'),
+            contact(0.4)]
     assert node(PARSE, msgs) == [
         {'type': 'hello', 'version': 1}, {'type': 'echo', 'seq': 41},
         {'type': 'feedback', 'event': 7, 'name': 'FAULT', 'reason': 'stale input'},
-        {'type': 'bye', 'reason': 'another page connected'}]
+        {'type': 'bye', 'reason': 'another page connected'},
+        {'type': 'contact', 'level': 0.4}]

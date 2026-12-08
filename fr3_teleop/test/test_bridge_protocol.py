@@ -23,7 +23,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from fr3_teleop_bridge.protocol import FrameError, LinkStats, parse_frame  # noqa: E402
+from fr3_teleop_bridge.protocol import contact, FrameError, LinkStats, parse_frame  # noqa: E402
 
 # A Quest Touch controller frame: trigger half pulled, grip held, A down,
 # thumbstick pushed right and away.
@@ -171,3 +171,11 @@ def test_the_left_controller_is_optional_and_checked():
                 {'stick': [float('nan'), 0.0], 'x': False, 'y': False}):
         with pytest.raises(FrameError):
             parse_frame(frame(left=bad))
+
+
+def test_contact_level_is_kept_in_zero_to_one():
+    assert json.loads(contact(0.4)) == {'type': 'contact', 'level': 0.4}
+    assert json.loads(contact(2.0))['level'] == 1.0
+    assert json.loads(contact(-0.5))['level'] == 0.0
+    assert json.loads(contact(math.nan))['level'] == 0.0
+    assert json.loads(contact(math.inf))['level'] == 0.0

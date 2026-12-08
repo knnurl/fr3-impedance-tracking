@@ -83,6 +83,7 @@ from fr3_teleop.msg import TeleopFeedback, XrInput  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor  # noqa: E402
 from rclpy.node import Node  # noqa: E402
+from std_msgs.msg import Float64  # noqa: E402
 import websockets  # noqa: E402
 
 # A Quest with one right controller (and a left one the page must ignore).
@@ -167,6 +168,7 @@ class Watcher(Node):
         self.create_subscription(XrInput, '/teleop_bridge/xr_input', self._input, 1000)
         self.create_subscription(DiagnosticStatus, '/teleop_bridge/link', self._link, 10)
         self.feedback = self.create_publisher(TeleopFeedback, '/teleop_node/feedback', 10)
+        self.haptic = self.create_publisher(Float64, '/teleop_node/haptic', 1)
 
     def _input(self, m):
         with self.lock:
@@ -387,6 +389,31 @@ def run_checks(check, w, pw, url, restart_bridge, shots):
     p = pulses_after(t_js)
     check('a new event cuts the old pattern short',
           [x['i'] for x in p][-1] == 0.3 and 0.8 not in [x['i'] for x in p], p)
+
+    # Contact: a steady buzz on the right controller, never over an event's pattern.
+    def contact(level, n):
+        for _ in range(n):
+            w.haptic.publish(Float64(data=level))
+            time.sleep(0.05)
+
+    t_js = page.evaluate('performance.now()')
+    contact(0.5, 6)
+    time.sleep(0.1)
+    p = pulses_after(t_js)
+    check('contact at 0.5: a 70 ms pulse at 0.6 per message, so the buzz is steady',
+          len(p) >= 5 and all(abs(x['i'] - 0.6) < 1e-9 and x['d'] == 70 for x in p), p)
+    t_js = page.evaluate('performance.now()')
+    w.send(TeleopFeedback.FAULT, 'pushing 30 N')
+    time.sleep(0.05)
+    contact(0.5, 5)                              # within FAULT's 620 ms pattern
+    time.sleep(0.6)
+    p = pulses_after(t_js)
+    check('contact waits while an event pattern plays',
+          [(x['i'], x['d']) for x in p] == [(1.0, 250), (1.0, 250)], p)
+    t_js = page.evaluate('performance.now()')
+    contact(0.0, 3)
+    time.sleep(0.1)
+    check('contact at 0 is silent', pulses_after(t_js) == [], pulses_after(t_js))
     # M6's events cross the real bridge by name, and the page knows them.
     w.send(TeleopFeedback.GRIPPER_EMPTY, 'closed on nothing (0.4 mm)')
     time.sleep(0.3)

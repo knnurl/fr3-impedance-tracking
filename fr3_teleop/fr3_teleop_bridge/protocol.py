@@ -36,6 +36,8 @@ Bridge to page:
     {"type": "echo", "seq": 42}                      per frame, at once: the page
                                                      times the round trip on its own clock
     {"type": "feedback", "event": 5, "name": "ENGAGED", "reason": ""}
+    {"type": "contact", "level": 0.4}                how hard the arm presses, 0 to 1,
+                                                     for the right controller's vibration
     {"type": "bye", "reason": "..."}                 when a newer page takes over
 
 A frame that fails any check is dropped whole and counted: nothing half
@@ -212,6 +214,13 @@ def echo(seq):
 
 def feedback(event, name, reason):
     return json.dumps({'type': 'feedback', 'event': event, 'name': name, 'reason': reason})
+
+
+def contact(level):
+    """teleop_node's haptic level, kept in [0, 1]; anything else is 0."""
+    level = float(level)
+    level = min(1.0, max(0.0, level)) if math.isfinite(level) else 0.0
+    return json.dumps({'type': 'contact', 'level': round(level, 3)})
 
 
 def bye(reason):
