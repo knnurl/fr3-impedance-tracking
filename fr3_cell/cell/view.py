@@ -540,6 +540,12 @@ class MainWindow(QMainWindow):
         root.addLayout(body, 1)
         root.addWidget(self._build_stop_bar())
         self.overlay = self._build_overlay(central)
+        from teleop_view import TeleopWindow      # here: teleop_view imports this module
+        self.teleop_win = TeleopWindow(self)
+        self._was_teleop = False
+        # The TELEOP settings are the window's widgets; saved and restored from here.
+        for name in ('teleop_cb', 'pivot', 'push_mode', 'push_n', 'stop_cb', 'stop_n'):
+            setattr(self, name, getattr(self.teleop_win, name))
 
     def _build_status_bar(self):
         bar = panel('bar')
@@ -863,8 +869,16 @@ class MainWindow(QMainWindow):
         r = QHBoxLayout()
         r.setSpacing(8)
         r.addWidget(self._btn('teleop', height=36), 2)
+        tw = QPushButton('TELEOP WINDOW  ▸')
+        tw.setProperty('kind', 'quiet')
+        tw.setFocusPolicy(Qt.NoFocus)
+        tw.setMinimumHeight(36)
+        tw.setToolTip('The session\'s data, START / STOP and the TELEOP settings, in their own '
+                      'window; it also opens when TELEOP starts')
+        tw.clicked.connect(lambda: self.teleop_win.open())
+        r.addWidget(tw, 1)
         self.teleop_state = lab('', 'caption', wrap=True)
-        r.addWidget(self.teleop_state, 4)
+        r.addWidget(self.teleop_state, 3)
         self.tq_sec.v.addLayout(r)
 
         gh = QHBoxLayout()
@@ -1036,54 +1050,13 @@ class MainWindow(QMainWindow):
             g.addWidget(w, r, 1)
 
         self._category(v, 'TELEOP')
-        g = self._group(v, 'SESSION')
-        # A block, so it is kept across launches (persist.py), unlike the
-        # interlocks that are relaxed; the site lock in config/settings.yaml
-        # overrides it.
-        self.teleop_cb = QCheckBox('TELEOP allowed')
-        self.teleop_cb.setFocusPolicy(Qt.NoFocus)
-        self.teleop_cb.setChecked(st.teleop_allowed)
-        self.teleop_cb.setEnabled(st.teleop_allowed)
-        self.teleop_cb.setToolTip('Untick to block TELEOP on this panel; kept across launches. '
-                                  if st.teleop_allowed else
-                                  'Disabled for this cell: teleop_allowed is false in '
-                                  'fr3_cell/cell/config/settings.yaml.')
-        self.teleop_cb.toggled.connect(lambda on: self.b.set_param('teleop_enabled', bool(on)))
-        self.b.set_param('teleop_enabled', bool(st.teleop_allowed))
-        g.addWidget(self.teleop_cb, 0, 0, 1, 2)
-        self.pivot = self._spin(0.0, 0, 500, 0, None)   # teleop_node's teleop_pivot_m range
-        self.pivot.setToolTip('A held on the right controller turns the tool without moving '
-                              'this point: the TCP pushed this far along the tool\'s z. 0 = the '
-                              'TCP. Changes during TELEOP count from the next grip release.')
-        self.pivot.valueChanged.connect(lambda x: self.b.set_param('teleop_pivot_mm', float(x)))
-        g.addWidget(lab('A-hold pivot  mm', 'caption'), 1, 0)
-        g.addWidget(self.pivot, 1, 1)
-
-        g = self._group(v, 'FORCE  (live during TELEOP)')
-        self.push_mode = self._combo(C.TELEOP_PUSH_MODES, C.TELEOP_PUSH_MODES[0],
-                                     lambda t: self.b.set_param('teleop_push_mode', t))
-        self.push_mode.setToolTip('When the push cap is on: always, only in fine mode (B) or '
-                                  'with A held, or off.')
-        self.push_n = self._spin(C.TELEOP_PUSH_N_DEFAULT, *C.TELEOP_PUSH_N_RANGE, 0, None)
-        self.push_n.setToolTip('The most the arm presses into anything: the target is cut so '
-                               'the controller\'s spring pulls at most this hard. The right '
-                               'controller vibrates harder up to it.')
-        self.push_n.valueChanged.connect(lambda x: self.b.set_param('teleop_push_n', float(x)))
-        self.stop_cb = QCheckBox('force stop: hold when pushed harder')
-        self.stop_cb.setFocusPolicy(Qt.NoFocus)
-        self.stop_cb.setToolTip('While driving, an external force over the stop holds the arm '
-                                'and drops the grip, as a fault: an impact, or a link touching '
-                                'something. Release the grip to drive again.')
-        self.stop_cb.toggled.connect(lambda on: self.b.set_param('teleop_stop_on', bool(on)))
-        self.stop_n = self._spin(C.TELEOP_STOP_N_DEFAULT, *C.TELEOP_STOP_N_RANGE, 0, None)
-        self.stop_n.valueChanged.connect(lambda x: self.b.set_param('teleop_stop_n', float(x)))
-        g.addWidget(lab('push cap', 'caption'), 0, 0)
-        g.addWidget(self.push_mode, 0, 1)
-        g.addWidget(lab('push cap  N', 'caption'), 1, 0)
-        g.addWidget(self.push_n, 1, 1)
-        g.addWidget(self.stop_cb, 2, 0, 1, 2)
-        g.addWidget(lab('force stop  N', 'caption'), 3, 0)
-        g.addWidget(self.stop_n, 3, 1)
+        v.addWidget(lab('Allowed, the A-hold pivot, the push cap and the force stop are in '
+                        'the TELEOP window.', 'caption', wrap=True))
+        tw = QPushButton('open the TELEOP window')
+        tw.setProperty('kind', 'quiet')
+        tw.setFocusPolicy(Qt.NoFocus)
+        tw.clicked.connect(lambda: self.teleop_win.open())
+        v.addWidget(tw)
 
         self._category(v, 'CONTROLLER')
         g = self._group(v, 'GAINS  (numeric - pending until APPLY)')
@@ -1385,6 +1358,7 @@ class MainWindow(QMainWindow):
         if self.may_close:
             if self.settings_path is not None:
                 self._save_settings()
+            self.teleop_win.hide()
             e.accept()
             return
         e.ignore()
@@ -1629,6 +1603,11 @@ class MainWindow(QMainWindow):
         self._render_grip(s)
         self._render_teleop(s)
         self._render_buttons(s, en, nxt, now, trk)
+        tele = logic.teleoping(s, st)
+        if tele and not self._was_teleop:
+            self.teleop_win.open()
+        self._was_teleop = tele
+        self.teleop_win.render(s, now)
         self.pos_sec.set_inactive(m != 'POSITION',
                                   'impedance holds the arm - RELEASE returns here'
                                   if m == 'TORQUE' else 'no position control right now')
@@ -1823,6 +1802,7 @@ class MainWindow(QMainWindow):
         tele = logic.teleoping(s, st)
         set_text(self.marker_head, logic.teleop_heading(s) if tele else 'MARKER · CAMERA FRAME')
         self.tele_slider_row.setVisible(tele)
+        mk = s.marker
         if tele:
             tiles, frac = logic.teleop_tiles(s, st)
             for k, (name, (txt, unit)) in zip(MARKER_TILES, tiles.items()):
@@ -1833,7 +1813,6 @@ class MainWindow(QMainWindow):
             self.tele_speed.setValue(0 if frac is None else round(100 * frac))
             self.tele_speed.setEnabled(frac is not None)
         else:
-            mk = s.marker
             vals = {'dist': (mk and mk['dist_mm'], '.1f'),
                     'lateral': (mk and mk['lat_mm'], '.2f'),
                     'tilt': (mk and mk['tilt_deg'], '.2f'),

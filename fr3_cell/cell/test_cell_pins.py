@@ -389,7 +389,7 @@ def test_ros_side_never_touches_qt():
 
 
 def test_window_and_decisions_never_touch_ros():
-    for name in ('view.py', 'logic.py', 'palette.py', 'choices.py', 'visual.py',
+    for name in ('view.py', 'teleop_view.py', 'logic.py', 'palette.py', 'choices.py', 'visual.py',
                  'actions.py', 'core.py', 'persist.py'):
         # module level only: core.shutdown_ros imports rclpy when it runs
         assert not _imports(name, top_level=True) & {'rclpy', 'ros_node'}, name

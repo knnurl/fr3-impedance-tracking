@@ -41,9 +41,13 @@ class Recorder(visual.SceneBackend):
     def __init__(self, sc):
         super().__init__(sc)
         self.cmds = []
+        self.params = []
 
     def command(self, name, *a):
         self.cmds.append((name, *a))
+
+    def set_param(self, name, value):
+        self.params.append((name, value))
 
     def names(self):
         return [c[0] for c in self.cmds]
@@ -267,3 +271,91 @@ def test_the_pose_source_dropdown_is_idle_only_and_never_commands_by_itself(app,
     assert 'pose_source' not in b.names()             # showing is not choosing
     w, b = make('tracking')
     assert not w.source.isEnabled() and 'Not available' in w.source.toolTip()
+
+
+# ---------------------------------------------------------------- TELEOP window
+
+def test_the_panel_renders_whole_during_teleop(make):
+    """Every render runs to the end in TELEOP (the joints line is drawn after
+    the telemetry tiles, the torque note after that)."""
+    w, _b = make('teleop')
+    w.render()                                    # raises if any part of it does
+    assert w.joints_lbl.text().startswith('joints  nearest J4')
+
+
+def test_the_teleop_settings_live_in_the_teleop_window_not_the_drawer(make):
+    w, _b = make()
+    for name in ('teleop_cb', 'pivot', 'push_mode', 'push_n', 'stop_cb', 'stop_n'):
+        widget = getattr(w, name)
+        assert widget.window() is w.teleop_win, name
+        assert not w.drawer.isAncestorOf(widget), name
+
+
+def test_a_teleop_setting_changed_in_the_window_reaches_the_backend(make):
+    w, b = make()
+    w.teleop_win.push_mode.setCurrentText('off')
+    w.teleop_win.stop_cb.setChecked(True)
+    assert ('teleop_push_mode', 'off') in b.params
+    assert ('teleop_stop_on', True) in b.params
+
+
+def test_the_teleop_window_opens_when_a_session_starts_and_closing_only_hides_it(make):
+    w, b = make('idle')
+    assert not w.teleop_win.isVisible()
+    b.sc['snap'] = visual.scenes()['teleop']['snap']
+    w.render()
+    assert w.teleop_win.isVisible()
+    w.teleop_win.close()                          # the operator puts it away
+    assert not w.teleop_win.isVisible() and w.isVisible()
+    w.render()                                    # the same session: it stays away
+    assert not w.teleop_win.isVisible()
+    b.sc['snap'] = visual.scenes()['idle']['snap']
+    w.render()
+    b.sc['snap'] = visual.scenes()['teleop']['snap']
+    w.render()                                    # the next session opens it again
+    assert w.teleop_win.isVisible()
+    w.may_close = True
+    w.close()                                     # the panel closing takes it along
+    assert not w.teleop_win.isVisible()
+
+
+def test_the_teleop_windows_buttons_are_the_panels_own(make):
+    w, b = make('teleop')
+    tw = w.teleop_win
+    assert tw.isVisible()
+    assert tw.start_btn.state == w.buttons['teleop'].state
+    assert tw.start_btn.text() == 'END TELEOP'
+    tw.start_btn.click()
+    tw.stop_btn.click()
+    assert b.names() == ['end_teleop', 'stop_now']
+    assert tw.stop_btn.objectName() == 'stopNow'
+
+
+def test_a_blocked_start_in_the_teleop_window_says_why_and_runs_nothing(make):
+    w, b = make('idle')                           # position mode: TELEOP needs HOLD
+    tw = w.teleop_win
+    tw.open()
+    w.render()
+    assert tw.start_btn.state == 'blocked' == w.buttons['teleop'].state
+    assert tw.start_btn.toolTip() == w.buttons['teleop'].toolTip()
+    tw.start_btn.click()
+    assert 'teleop' not in b.names() and 'torque_attempt' in b.names()
+    assert 'not available' in w.log_box.toPlainText()
+
+
+def test_the_teleop_window_shows_the_force_against_the_cap(make):
+    w, _b = make('teleop')
+    tw = w.teleop_win
+    assert tw.tiles['force'].text() == '12.4' and tw.tiles['lead'].text() == '14.2'
+    assert tw.force_txt.text().startswith('push cap 15 N in force   ·   force stop off')
+    assert tw.state_lbl.text() == 'ENGAGED   ·   FINE'
+    assert (tw.force_bar.force, tw.force_bar.cap, tw.force_bar.stop) == (12.4, 15.0, None)
+
+
+def test_the_teleop_window_shows_nothing_without_a_session(make):
+    w, _b = make('idle')
+    tw = w.teleop_win
+    tw.open()
+    w.render()
+    assert all(v.text() == '—' for k, v in tw.tiles.items() if k != 'joints')
+    assert tw.state_lbl.text() == 'NO SESSION' and tw.force_bar.force is None

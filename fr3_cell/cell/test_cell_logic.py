@@ -590,6 +590,29 @@ def test_teleop_heading_says_rotate_only_and_the_pivot_while_a_is_held():
     assert L.teleop_heading(s) == 'TELEOP · QUEST'
 
 
+def test_teleop_readout_reads_the_force_and_the_cap_in_force():
+    s = holding_for_teleop(teleop={'force_n': '12.4', 'push_cap_n': '15', 'max_push_n': '15',
+                                   'force_stop_n': '0', 'lead_mm': '8.5',
+                                   'rot_lead_deg': '1.2', 'input_age_s': '0.012'})
+    r = L.teleop_readout(s)
+    assert (r['force_n'], r['cap_n'], r['max_push_n'], r['stop_n']) == (12.4, 15.0, 15.0, None)
+    assert (r['lead_mm'], r['rot_lead_deg']) == (8.5, 1.2)
+    assert r['input_ms'] == pytest.approx(12.0)
+    assert r['push_text'] == 'push cap 15 N in force'
+
+
+def test_teleop_readout_says_when_the_cap_is_off_or_waiting():
+    waiting = holding_for_teleop(teleop={'push_cap_n': '0', 'max_push_n': '15',
+                                         'force_stop_n': '25'})
+    r = L.teleop_readout(waiting)
+    assert r['cap_n'] is None and r['stop_n'] == 25.0
+    assert r['push_text'] == 'push cap 15 N in fine mode or A held - not in force now'
+    off = holding_for_teleop(teleop={'push_cap_n': '0', 'max_push_n': '0'})
+    assert L.teleop_readout(off)['push_text'] == 'push cap off'
+    r = L.teleop_readout(holding_for_teleop(teleop={'force_n': '-'}))   # no state yet
+    assert r['force_n'] is None and r['input_ms'] is None and r['push_text'] == 'push cap —'
+
+
 def test_teleop_only_from_hold():
     assert L.enable(holding_for_teleop(), ST)['teleop'].ok
     s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})

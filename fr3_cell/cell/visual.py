@@ -13,15 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Visual regression for the window: five fixed scenes, captured offscreen.
+"""Visual regression for the window: six fixed scenes, captured offscreen.
 
     python3 fr3_cell/cell/visual.py             # recapture and diff (exit 1 on a change)
     python3 fr3_cell/cell/visual.py --update    # accept the current look as baseline
     python3 fr3_cell/cell/visual.py --out DIR   # keep captures and diffs in DIR
 
 Scenes: idle, aligning (position mode), tracking (torque mode), reflex,
-vision stale. Each is a logic.Snap the mock cell produces (mock_smoke.py
-reaches every one of these states live); here they are frozen - fixed
+vision stale, and teleop, whose TELEOP window is captured too. Each but
+teleop is a logic.Snap the mock cell produces (mock_smoke.py reaches them
+live); teleop's carries teleop_node's status fields. Here they are frozen - fixed
 clock, fixed plots, fixed log - so a pixel change means the window changed.
 No ROS, no robot, no display: QT_QPA_PLATFORM=offscreen.
 
@@ -137,6 +138,29 @@ def scenes():
             log=['11:08:12  setpoint -20 mm along tool Z (stroke) - lead now 20.0 mm',
                  '11:08:13  robot mode MOVE -> REFLEX  (11:08:13.402)',
                  '11:08:13  a reflex stops the robot - it does not free it']),
+        'teleop': dict(
+            snap=L.Snap(**{**BASE, **torque, 'teleoping': True, 'teleop_age': 0.05,
+                           'teleop_node_up': True, 'force': (2.1, -0.6, -12.0),
+                           'tcp': (0.462, 0.018, 0.212), 'marker': None,
+                           'teleop': {'state': 'engaged', 'level': 0, 'reason': '',
+                                      'input_age_s': '0.011', 'lead_mm': '14.2',
+                                      'rot_lead_deg': '1.6', 'rotation': 'on',
+                                      'gripper': 'open', 'width_mm': '80.0',
+                                      'speed_mps': '0.100', 'speed_min_mps': '0.025',
+                                      'speed_max_mps': '0.300', 'fine': 'on',
+                                      'position': 'on', 'pivot_mm': '0', 'force_n': '12.4',
+                                      'push_cap_n': '15', 'max_push_n': '15',
+                                      'push_fine_only': 'false', 'force_stop_n': '0'},
+                           'teleop_link': {'connected': 'true', 'rate_hz': '90.0',
+                                           'rtt_p50_ms': '1.9'},
+                           'teleop_link_age': 0.4}),
+            fhist=series(150, lambda x: (2.0 + 10 * max(0.0, x - 0.6), 4.0 + 10 * x)),
+            thist=series(300, lambda x: (1.5 + 11 * max(0.0, x - 0.6) / 0.4,
+                                         3.0 + 11 * max(0.0, x - 0.6) / 0.4)),
+            gains=COMMISSION, slew=(0.1, 0.45), image=image(marker=False),
+            log=['11:12:30  TELEOP: ready - squeeze the grip to drive',
+                 '11:12:31  TELEOP push cap 15 N always, force stop off',
+                 '11:12:44  teleop: engaged']),
         'vision_stale': dict(
             snap=L.Snap(**{**BASE, 'marker_age': 0.82, 'marker': None, 'image_age': 0.9,
                            'marker_why': None}),
@@ -211,6 +235,15 @@ def capture(out_dir):
         path = out_dir / f'{name}.png'
         win.grab().save(str(path))
         paths[name] = path
+        if 'thist' in sc:                      # the TELEOP window, opened by the session
+            tw = win.teleop_win
+            tw.hist.clear()
+            tw.hist.extend((t, *v) for t, v in sc['thist'])
+            tw.render(sc['snap'], NOW)
+            QCoreApplication.processEvents()
+            path = out_dir / f'{name}_window.png'
+            tw.grab().save(str(path))
+            paths[f'{name}_window'] = path
         win.may_close = True
         win.close()
     app.processEvents()

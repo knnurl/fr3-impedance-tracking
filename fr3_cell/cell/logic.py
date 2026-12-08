@@ -389,6 +389,37 @@ def teleop_prompt(s, st):
     return TELEOP_PROMPTS.get(s.teleop.get('state'), s.teleop.get('state', ''))
 
 
+def teleop_readout(s):
+    """The TELEOP window's numbers from teleop_node's status, None where
+    unknown: force_n (tared, filtered), the push cap in force now (cap_n,
+    None when off or waiting for fine / A held) and as set (max_push_n), the
+    force stop (stop_n, None when off), the lead (lead_mm, rot_lead_deg) and
+    the headset input's age (input_ms). push_text says the cap in words."""
+    t = s.teleop or {}
+
+    def num(key):
+        try:
+            v = float(t.get(key, 'nan'))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
+    cap, max_push, stop, age = (num('push_cap_n'), num('max_push_n'), num('force_stop_n'),
+                                num('input_age_s'))
+    if max_push is None:
+        text = 'push cap —'
+    elif max_push <= 0.0:
+        text = 'push cap off'
+    elif cap:
+        text = f'push cap {max_push:.0f} N in force'
+    else:
+        text = f'push cap {max_push:.0f} N in fine mode or A held - not in force now'
+    return {'force_n': num('force_n'), 'cap_n': cap or None, 'max_push_n': max_push,
+            'stop_n': stop or None, 'lead_mm': num('lead_mm'),
+            'rot_lead_deg': num('rot_lead_deg'),
+            'input_ms': None if age is None else age * 1000.0, 'push_text': text}
+
+
 def lead_mm(s, st):
     """Spring lead: the node's while it tracks or teleoperates, else the GUI's
     own setpoint."""
