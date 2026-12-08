@@ -2507,3 +2507,128 @@ TEST(PushCap, TheStiffnessInForceSetsTheDistance)
     const Command c = walk(s, f, kHand + xr_from_base(0, {0.2, 0, 0}));
     EXPECT_NEAR(c.eq.getOrigin().x() - kArm.getOrigin().x(), 0.01, 1e-9);
 }
+
+// --- the force guard ----------------------------------------------------------------
+
+namespace {
+
+Force guard25(const tf2::Vector3 &contact)
+{
+    Force f = cap15();
+    f.stop_n = 25.0;
+    f.contact_n = contact;
+    return f;
+}
+
+}  // namespace
+
+TEST(ForceGuard, OverTheStopWhileDrivingHoldsDropsTheClutchAndBuzzes)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);
+    s.set_force(guard25({0, 0, 0}));
+    engaged(s, f);
+    walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}));
+    // Something hits the arm: 30 N.
+    const tf2::Transform hit(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.005, 0, 0));
+    s.set_force(guard25({30.0, 0, 0}));
+    const Command c = tick(s, f, hit);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    expect_near(c.eq.getOrigin(), hit.getOrigin());
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(c.event, E::kFault);
+    EXPECT_EQ(c.reason, "pushing 30 N, over the 25 N stop - release the grip");
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+    // The grip still held: nothing moves, however the hand goes.
+    s.set_force(guard25({0, 0, 0}));
+    bool all_none = true;
+    walk(s, f, f.hand + xr_from_base(0, {0.1, 0, 0}), hit, &all_none);
+    EXPECT_TRUE(all_none);
+    // Released and pressed again, the force gone: it drives again, from the hold.
+    f.grip(false);
+    tick(s, f, hit);
+    f.grip(true);
+    const Command again = tick(s, f, hit);
+    EXPECT_EQ(again.act, Command::Act::kPublish);
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
+    expect_near(again.eq.getOrigin(), hit.getOrigin());
+}
+
+TEST(ForceGuard, UnderTheStopOrOffNothingHappens)
+{
+    Feed f;
+    Session s = start(f);
+    s.set_force(guard25({0, 24.0, 0}));
+    engaged(s, f);
+    Command c = walk(s, f, kHand + xr_from_base(0, {0.02, 0, 0}));
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_FALSE(c.fault);
+    Force off = guard25({0, 0, 60.0});
+    off.stop_n = 0.0;
+    s.set_force(off);
+    c = walk(s, f, f.hand + xr_from_base(0, {0.02, 0, 0}));
+    EXPECT_EQ(c.act, Command::Act::kPublish);
+    EXPECT_FALSE(c.fault);
+    EXPECT_EQ(s.mode(), Session::Mode::kEngaged);
+}
+
+TEST(ForceGuard, AnUnknownForceTripsItWhenOn)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    s.set_force(guard25({NAN, 0, 0}));
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_NE(c.reason.find("unknown"), std::string::npos) << c.reason;
+}
+
+TEST(ForceGuard, APressWhilePushingDoesNotEngage)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    s.set_force(guard25({0, 0, 40.0}));
+    f.grip(true);
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    EXPECT_EQ(s.mode(), Session::Mode::kReady);
+}
+
+TEST(ForceGuard, ReadyAndStillAPushOnTheHeldArmIsNotAFault)
+{
+    // 2026-12-03 13:13: hands pushed the held arm at 20-31 N. Nothing was
+    // being driven, so nothing to stop.
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    s.set_force(guard25({31.0, 0, 0}));
+    const Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kNone);
+    EXPECT_FALSE(c.fault);
+}
+
+TEST(ForceGuard, ANudgeIntoSomethingHoldsAndWaitsForTheStickAtRest)
+{
+    Feed f;
+    Session s = start(f);
+    calibrate(s, f, 0.0);
+    f.left_y = 1.0;  // pulled back: toward the fingertips, down into the table
+    ASSERT_EQ(tick(s, f).act, Command::Act::kPublish);
+    s.set_force(guard25({0, 0, -30.0}));
+    Command c = tick(s, f);
+    EXPECT_EQ(c.act, Command::Act::kHold);
+    EXPECT_TRUE(c.fault);
+    s.set_force(guard25({0, 0, 0}));
+    for (int i = 0; i < 5; ++i) {
+        c = tick(s, f);
+        EXPECT_NE(c.act, Command::Act::kPublish) << i;  // the stick still pulled
+    }
+    f.left_y = 0.0;
+    tick(s, f);
+    f.left_y = 1.0;
+    EXPECT_EQ(tick(s, f).act, Command::Act::kPublish);
+}

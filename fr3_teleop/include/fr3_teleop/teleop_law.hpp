@@ -547,6 +547,14 @@ struct Force
     tf2::Vector3 k_pos_tool{0.0, 0.0, 0.0};  // the stiffness in force, N/m on the tool's axes
     double max_push_n{0.0};                  // the push cap (push_target); 0 = off
     bool push_fine_only{false};              // the cap only in fine mode or with A held
+    // The force guard: while the arm is being driven (ENGAGED, or a nudge),
+    // an external force over stop_n holds it where it is and drops the
+    // clutch, as a fault. It catches what the cap cannot: an impact, a link
+    // touching something. 0 = off.
+    double stop_n{0.0};
+    // The external force, tared and filtered: the arm's push on the world,
+    // N, in the base frame.
+    tf2::Vector3 contact_n{0.0, 0.0, 0.0};
 };
 
 // One TELEOP session, from START to STOP. The node seeds it with the measured
@@ -638,6 +646,23 @@ public:
     }
     double pivot_m() const { return pivot_m_; }
     void set_force(const Force &f) { force_ = f; }
+    // Empty unless the force guard trips now. A force that is not a number
+    // trips it: the guard is on and cannot tell.
+    std::string force_stop() const
+    {
+        if (!(force_.stop_n > 0.0)) {
+            return {};
+        }
+        const double f = force_.contact_n.length();
+        if (f <= force_.stop_n) {
+            return {};
+        }
+        if (!std::isfinite(f)) {
+            return "the external force is unknown - release the grip";
+        }
+        return "pushing " + newtons(f) + " N, over the " + newtons(force_.stop_n) +
+               " N stop - release the grip";
+    }
     // Whether the push cap cuts targets now.
     bool push_capped() const
     {
@@ -1018,6 +1043,10 @@ private:
     Command nudge_ready(const Nudge &n, const tf2::Transform &measured_ee, const Veto &veto,
                         const std::string &fault_why)
     {
+        if (const std::string stop = force_stop(); !stop.empty()) {
+            drop_clutch();  // the stick must come back to rest before it nudges again
+            return hold(measured_ee, stop, true);
+        }
         nudged_ = true;
         twisted_ = twisted_ || n.dtheta != 0.0;
         const tf2::Vector3 want = last_.getOrigin() + back_along_tool(n.dz);
@@ -1077,6 +1106,10 @@ private:
                     event = Command::Event::kEngaged;
                 }
                 break;
+        }
+        if (const std::string stop = force_stop(); !stop.empty()) {
+            drop_clutch();
+            return hold(measured_ee, stop, true);
         }
         const double scale = fine_ ? cfg_.fine_scale : cfg_.scale;
         // The hand's turn since the press, about the base's axes, scaled.
