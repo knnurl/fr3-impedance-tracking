@@ -657,3 +657,21 @@ def test_teleop_silent_node_is_a_mismatch():
 def test_teleop_chip():
     con = L.chips(teleop('engaged'), ST)[3]
     assert con.value == 'impedance · teleop'
+
+
+def test_teleop_force_params_map_the_drawer_to_teleop_node():
+    assert L.teleop_force_params('always', 15.0, False, 25.0) == {
+        'teleop_max_push_n': 15.0, 'teleop_push_fine_only': False, 'teleop_force_stop_n': 0.0}
+    assert L.teleop_force_params('fine + A held', 12.0, True, 25.0) == {
+        'teleop_max_push_n': 12.0, 'teleop_push_fine_only': True, 'teleop_force_stop_n': 25.0}
+    assert L.teleop_force_params('off', 15.0, True, 30.0)['teleop_max_push_n'] == 0.0
+    # An unknown mode errs toward the cap, never off.
+    assert L.teleop_force_params('?', 15.0, False, 25.0)['teleop_max_push_n'] == 15.0
+
+
+def test_teleop_force_text_says_what_is_in_force():
+    say = lambda *a: L.teleop_force_text(L.teleop_force_params(*a))   # noqa: E731
+    assert say('always', 15.0, False, 25.0) == 'push cap 15 N always, force stop off'
+    assert say('fine + A held', 12.0, True, 25.0) == \
+        'push cap 12 N in fine mode or A held, force stop 25 N'
+    assert say('off', 15.0, False, 25.0) == 'push cap off, force stop off'

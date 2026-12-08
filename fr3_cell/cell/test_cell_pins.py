@@ -92,6 +92,28 @@ def test_choices_match_core():
     assert C.GAIN_LIMITS == core.GAIN_LIMITS
     assert C.MAX_LEAD_MM == core.MAX_LEAD_MM
     assert C.CONTACT_N == core.CONTACT_WRENCH[0] and C.REFLEX_N == core.COLLISION_WRENCH[0]
+    assert C.TELEOP_PUSH_MODES == core.TELEOP_PUSH_MODES
+    assert C.TELEOP_PUSH_N_DEFAULT == core.TELEOP_PUSH_N_DEFAULT
+    assert C.TELEOP_PUSH_N_RANGE == core.TELEOP_PUSH_N_RANGE
+    assert C.TELEOP_STOP_N_DEFAULT == core.TELEOP_STOP_N_DEFAULT
+    assert C.TELEOP_STOP_N_RANGE == core.TELEOP_STOP_N_RANGE
+
+
+def test_teleop_force_settings_match_teleop_node():
+    """The drawer's defaults are the yaml's (cap on, always; no stop), its
+    ranges inside the node's, and each value goes out typed as the yaml
+    declares it: a double where a bool is declared refuses the whole set."""
+    shipped = _shipped()
+    assert core.TELEOP_PUSH_MODES[0] == 'always' and not shipped['teleop_push_fine_only']
+    assert shipped['teleop_max_push_n'] == core.TELEOP_PUSH_N_DEFAULT
+    assert shipped['teleop_force_stop_n'] == 0.0
+    assert core.TELEOP_PUSH_N_RANGE == (5.0, 30.0)                 # teleop_node's push_ok
+    assert core.TELEOP_STOP_N_RANGE == (10.0, 38.0)                # its stop_ok
+    assert core.TELEOP_STOP_N_RANGE[1] < core.COLLISION_WRENCH[0]
+    for mode in core.TELEOP_PUSH_MODES:
+        for k, v in L.teleop_force_params(mode, 15.0, True, 25.0).items():
+            assert (isinstance(v, bool), isinstance(v, float)) == \
+                (isinstance(shipped[k], bool), isinstance(shipped[k], float)), k
 
 
 def test_logic_constants_match_core():

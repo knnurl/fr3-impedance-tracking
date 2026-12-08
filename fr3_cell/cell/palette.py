@@ -67,6 +67,8 @@ QFrame#bar {{ background: {T['surface']}; border-bottom: 1px solid {T['line_dim'
 QFrame#stopbar {{ background: {T['surface']}; border-top: 1px solid {T['line']}; }}
 QLabel {{ background: transparent; }}
 QLabel[role="section"] {{ color: {T['muted']}; font-size: {S}px; font-weight: bold; }}
+QLabel[role="category"] {{ color: {T['ink']}; font-size: {M}px; font-weight: bold;
+                          border-bottom: 1px solid {T['line']}; padding-bottom: 3px; }}
 QLabel[role="caption"], QLabel[role="unit"] {{ color: {T['muted']}; font-size: {S}px; }}
 QLabel[role="value"] {{ color: {T['ink']}; font-family: "{MONO_FONT}"; font-size: {L}px;
                        font-weight: bold; }}

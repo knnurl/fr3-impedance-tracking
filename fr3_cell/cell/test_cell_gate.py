@@ -505,26 +505,70 @@ def _teleop_cell(node, pivot_mm):
     c = types.SimpleNamespace(
         n=node, st=logic.Settings(), params=actions.Params(teleop_pivot_mm=pivot_mm),
         tracking=False, teleoping=False, logs=[], traces=[], _pivot_sent_mm=None,
-        _pivot_sending=False, _teleop_at=0.0, setpoint=None)
+        _pivot_sending=False, _force_sent=None, _force_sending=False, _teleop_at=0.0,
+        setpoint=None)
     c.say, c.trace = c.logs.append, c.traces.append
     c.blocked = lambda: None
     c.controller = lambda: 'impedance'
     c.floating_now = lambda: False
     c.open_trace = lambda: None
-    for name in ('start_teleop', '_set_teleoping', '_follow_pivot', '_send_pivot'):
+    for name in ('start_teleop', '_set_teleoping', '_follow_pivot', '_send_pivot',
+                 '_teleop_force', '_follow_force', '_send_force'):
         setattr(c, name, types.MethodType(getattr(actions.Cell, name), c))
     return c
 
 
-def test_teleop_start_hands_over_the_box_and_the_pivot():
+def test_teleop_start_hands_over_the_box_the_pivot_and_the_force_settings():
     node = _TeleopNode()
     c = _teleop_cell(node, 80.0)
     ok, _ = c.start_teleop()
     assert ok and c.teleoping
     assert node.sent == [{'teleop_box_x_m': list(c.st.box_x), 'teleop_box_y_m': list(c.st.box_y),
-                          'teleop_box_z_max_m': float(c.st.box_z_max), 'teleop_pivot_m': 0.08}]
+                          'teleop_box_z_max_m': float(c.st.box_z_max), 'teleop_pivot_m': 0.08,
+                          'teleop_max_push_n': 15.0, 'teleop_push_fine_only': False,
+                          'teleop_force_stop_n': 0.0}]
     c._follow_pivot()                       # unchanged: nothing more is sent
+    c._follow_force()
     assert len(node.sent) == 1
+
+
+def _wait_sent(c, node, n):
+    deadline = time.monotonic() + 2.0
+    while (c._force_sending or len(node.sent) < n) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def test_force_settings_changed_during_teleop_are_sent_once_and_said():
+    node = _TeleopNode()
+    c = _teleop_cell(node, 0.0)
+    c.start_teleop()
+    c.params = actions.Params(teleop_push_mode='fine + A held', teleop_push_n=12.0,
+                              teleop_stop_on=True, teleop_stop_n=25.0)
+    c._follow_force()
+    _wait_sent(c, node, 2)
+    assert node.sent[1:] == [{'teleop_max_push_n': 12.0, 'teleop_push_fine_only': True,
+                              'teleop_force_stop_n': 25.0}]
+    assert c.logs[-1] == 'TELEOP push cap 12 N in fine mode or A held, force stop 25 N'
+    c._follow_force()
+    time.sleep(0.05)
+    assert len(node.sent) == 2              # sent once
+    node.ok = False
+    c.params = actions.Params(teleop_push_mode='off')
+    c._follow_force()
+    _wait_sent(c, node, 3)
+    assert 'NOT applied' in c.logs[-1]
+    c._follow_force()
+    time.sleep(0.05)
+    assert len(node.sent) == 3              # said, not retried
+
+
+def test_no_force_settings_are_sent_outside_teleop():
+    node = _TeleopNode()
+    c = _teleop_cell(node, 0.0)
+    c.params = actions.Params(teleop_push_mode='off')
+    c._follow_force()
+    time.sleep(0.05)
+    assert node.sent == []
 
 
 def test_a_pivot_changed_during_teleop_is_sent_once_and_a_refusal_is_said():

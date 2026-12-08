@@ -227,3 +227,35 @@ def test_the_teleop_pivot_survives_a_restart(app, tmp_path):
     assert w2.pivot.value() == 120 and b.params['teleop_pivot_mm'] == 120.0
     w2.may_close = True
     w2.close()
+
+
+def test_the_teleop_force_settings_survive_a_restart(app, tmp_path):
+    p = tmp_path / 'settings.yaml'
+    w = _window(Live(p))
+    w.push_mode.setCurrentText('fine + A held')
+    w.push_n.setValue(12)
+    w.stop_cb.setChecked(True)
+    w.stop_n.setValue(30)
+    w._save_settings()
+    w.may_close = True
+    w.close()
+    b = Live(p)
+    w2 = _window(b)
+    assert (w2.push_mode.currentText(), w2.push_n.value(), w2.stop_cb.isChecked(),
+            w2.stop_n.value()) == ('fine + A held', 12, True, 30)
+    assert (b.params['teleop_push_mode'], b.params['teleop_push_n'], b.params['teleop_stop_on'],
+            b.params['teleop_stop_n']) == ('fine + A held', 12.0, True, 30.0)
+    w2.may_close = True
+    w2.close()
+
+
+def test_teleop_settings_are_saved_when_changed_not_only_at_close(app, tmp_path):
+    w = _window(Live(tmp_path / 'settings.yaml'))
+    for change in (lambda: w.pivot.setValue(40), lambda: w.teleop_cb.setChecked(False),
+                   lambda: w.push_n.setValue(20), lambda: w.stop_cb.setChecked(True),
+                   lambda: w.push_mode.setCurrentText('off')):
+        w._save_timer.stop()
+        change()
+        assert w._save_timer.isActive()
+    w.may_close = True
+    w.close()

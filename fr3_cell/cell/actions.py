@@ -80,6 +80,10 @@ class Params:
     b_slot: int = 1                   # drawer: PLACE AT B's slot (docs/operator_guide.md)
     teleop_enabled: bool = True       # drawer: TELEOP allowed (kept across launches)
     teleop_pivot_mm: float = 0.0      # drawer: A held turns the tool about this point on its z
+    teleop_push_mode: str = core.TELEOP_PUSH_MODES[0]     # drawer: when the push cap is on
+    teleop_push_n: float = core.TELEOP_PUSH_N_DEFAULT     # drawer: the most the arm presses
+    teleop_stop_on: bool = False                          # drawer: the force stop on
+    teleop_stop_n: float = core.TELEOP_STOP_N_DEFAULT     # drawer: and its N
     setpoint_mm: float = float(core.SETPOINT_MM_DEFAULT)
     axis: str = core.AXIS_CHOICES[0]
     over_lead: str = core.OVER_LEAD_DEFAULT
@@ -323,6 +327,8 @@ class Cell:
         self._episode_asks_seen = 0
         self._pivot_sent_mm = None        # the TELEOP pivot teleop_node was last handed
         self._pivot_sending = False
+        self._force_sent = None           # the TELEOP force settings teleop_node was last handed
+        self._force_sending = False
         node.on_mode_change = self._on_mode_change
         node.on_sample = self._sample
         self._read_calib_meta()
@@ -477,6 +483,7 @@ class Cell:
             self._episode_asks_seen = asks
             threading.Thread(target=self._episode_from_headset, daemon=True).start()
         self._follow_pivot()
+        self._follow_force()
         s.teleop_node_up = n.teleop_start_cli.service_is_ready()
         s.teleoping = self.teleoping
         s.teleop_enabled = p.teleop_enabled
@@ -1586,11 +1593,15 @@ class Cell:
         box = {'teleop_box_x_m': list(self.st.box_x), 'teleop_box_y_m': list(self.st.box_y),
                'teleop_box_z_max_m': float(self.st.box_z_max),
                'teleop_pivot_m': pivot_mm / 1000.0}
+        force = self._teleop_force()
+        box.update(force)
         ok, msg = self.n.set_teleop_params(box)
         self.trace({'rec': 'teleop_box', 'ok': ok, 'msg': msg, **box})
         if not ok:
-            return False, f'could not hand the box and pivot to {core.TELEOP_NODE} ({msg})'
+            return False, (f'could not hand the box, pivot and force settings to '
+                           f'{core.TELEOP_NODE} ({msg})')
         self._pivot_sent_mm = pivot_mm
+        self._force_sent = force
         self.open_trace()
         ok, msg = self.n.call_trigger(self.n.teleop_start_cli, core.TELEOP_CALL_TIMEOUT_S,
                                       core.TELEOP_NODE)
@@ -1623,6 +1634,32 @@ class Cell:
             self._pivot_sent_mm = mm
         finally:
             self._pivot_sending = False
+
+    def _teleop_force(self):
+        p = self.params
+        return logic.teleop_force_params(p.teleop_push_mode, p.teleop_push_n, p.teleop_stop_on,
+                                         p.teleop_stop_n)
+
+    def _follow_force(self):
+        """GUI thread: the force settings changed in the drawer during TELEOP
+        go to teleop_node off this thread, one send at a time."""
+        force = self._teleop_force()
+        if self.teleoping and force != self._force_sent and not self._force_sending:
+            self._force_sending = True
+            threading.Thread(target=self._send_force, args=(force,), daemon=True).start()
+
+    def _send_force(self, force):
+        """The force settings changed during TELEOP: in force at teleop_node's
+        next tick, mid-drive too. Sent once per change; a refusal is said,
+        not retried."""
+        try:
+            ok, msg = self.n.set_teleop_params(force)
+            self.trace({'rec': 'teleop_force', 'ok': ok, 'msg': msg, **force})
+            self.say(f'TELEOP {logic.teleop_force_text(force)}' if ok
+                     else f'TELEOP force settings NOT applied ({msg})')
+            self._force_sent = force
+        finally:
+            self._force_sending = False
 
     def stop_teleop(self):
         ok, msg = self.n.call_trigger(self.n.teleop_stop_cli, core.TELEOP_CALL_TIMEOUT_S,

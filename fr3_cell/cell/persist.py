@@ -15,7 +15,8 @@
 """The settings drawer, kept across restarts.
 
 The operator's drawer values (target and safety, the workspace box, motion
-steps, TRACK entry, marker loss, pose-jump alarm, camera view) are written
+steps, TRACK entry, marker loss, pose-jump alarm, GRIP, TELEOP's pivot and
+force settings, camera view) are written
 to ~/.config/fr3_cell/ on every change and restored at the next start.
 One file per cell: settings.yaml for the real one, settings_mock.yaml for the
 mock, so a mock experiment never leaks into a real session.
@@ -37,7 +38,8 @@ import yaml
 KEYS = ('standoff_mm', 'pos_tol_mm', 'inplane', 'floor_mm', 'box_x_mm', 'box_y_mm',
         'box_z_max_mm', 'step_mm', 'rot_deg', 'track_entry_mm', 'track_entry_deg',
         'marker_loss', 'marker_loss_ms', 'pose_jump_mm', 'camera', 'gains',
-        'grip_cube_mm', 'grip_force_n', 'teleop_enabled', 'teleop_pivot_mm')
+        'grip_cube_mm', 'grip_force_n', 'teleop_enabled', 'teleop_pivot_mm',
+        'teleop_push_mode', 'teleop_push_n', 'teleop_stop_on', 'teleop_stop_n')
 HEADER = ('# FR3 Cell Control - the settings drawer as last left, restored at start.\n'
           '# Written by the GUI on every change. Delete this file to go back to the\n'
           '# defaults in fr3_cell/cell/config/settings.yaml.\n')

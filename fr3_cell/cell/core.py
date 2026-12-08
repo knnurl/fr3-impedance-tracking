@@ -189,6 +189,16 @@ TELEOP_TARGET_RAW_TOPIC = f'/{TELEOP_NODE}/target_raw'   # the hand's ask, befor
 TELEOP_INPUT_TOPIC = '/teleop_bridge/xr_input'
 TELEOP_LINK_TOPIC = '/teleop_bridge/link'
 TELEOP_CALL_TIMEOUT_S = TRACK_CALL_TIMEOUT_S
+# The drawer's TELEOP force settings, handed to teleop_node at START and when
+# changed during TELEOP. The push cap (the most the arm presses into
+# anything): always, only in fine mode or with A held, or off; its N within
+# teleop_node's [5, 30]. The force stop (hold when pushed harder while
+# driving): off or on, its N within [10, 38], under COLLISION_WRENCH's 40 N.
+TELEOP_PUSH_MODES = ['always', 'fine + A held', 'off']
+TELEOP_PUSH_N_DEFAULT = 15.0
+TELEOP_PUSH_N_RANGE = (5.0, 30.0)
+TELEOP_STOP_N_DEFAULT = 25.0
+TELEOP_STOP_N_RANGE = (10.0, 38.0)
 # EPISODE: the ACT collector's single button (fr3_act/act_data_collector.py)
 # for teleop demonstrations, in its layout so its converter reads them:
 # episode_NNNN_<time>/joints (this bag) and /images (zed_stream's frames, on

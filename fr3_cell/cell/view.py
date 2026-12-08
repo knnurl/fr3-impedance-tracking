@@ -922,6 +922,11 @@ class MainWindow(QMainWindow):
         v.addLayout(g)
         return g
 
+    def _category(self, v, title):
+        """A heading over related groups: what the settings below act on."""
+        v.addSpacing(14)
+        v.addWidget(lab(title, 'category'))
+
     def _build_drawer(self):
         area = QScrollArea()
         area.setFixedWidth(360)
@@ -932,7 +937,31 @@ class MainWindow(QMainWindow):
         v.setSpacing(4)
         st = self.st
 
-        g = self._group(v, 'TARGET + SAFETY')
+        self._category(v, 'SAFETY')
+        g = self._group(v, 'CELL LIMITS')
+        self.gate_cb = QCheckBox('robot-state gate (move only in MOVE)')
+        self.gate_cb.setChecked(True)
+        self.gate_cb.setFocusPolicy(Qt.NoFocus)
+        self.gate_cb.toggled.connect(lambda on: self.b.command('gate', on))
+        g.addWidget(self.gate_cb, 0, 0, 1, 2)
+        g.addWidget(lab('workspace box  (fr3_link0, mm; floor above)', 'caption'), 1, 0, 1, 2)
+        self.box = {}
+        for r, (key, lo, hi) in enumerate((('x', *st.box_x), ('y', *st.box_y))):
+            self.box[key] = (self._field(f'{lo*1000:.0f}', self._box_changed, 60),
+                             self._field(f'{hi*1000:.0f}', self._box_changed, 60))
+            row = QHBoxLayout()
+            row.addWidget(self.box[key][0])
+            row.addWidget(lab('to', 'caption'))
+            row.addWidget(self.box[key][1])
+            row.addStretch(1)
+            g.addWidget(lab(f'{key}', 'caption'), 2 + r, 0)
+            g.addLayout(row, 2 + r, 1)
+        self.box['z'] = self._field(f'{st.box_z_max*1000:.0f}', self._box_changed, 60)
+        g.addWidget(lab('z max', 'caption'), 4, 0)
+        g.addWidget(self.box['z'], 4, 1)
+
+        self._category(v, 'POSITION MOVES')
+        g = self._group(v, 'ALIGN  (target)')
         self.target = self._combo(C.TARGET_MM, C.TARGET_MM_DEFAULT,
                                   lambda t: self.b.set_param('target_m', float(t) / 1000))
         self.tol = self._combo(C.POS_TOL_MM, C.POS_TOL_MM_DEFAULT,
@@ -947,28 +976,8 @@ class MainWindow(QMainWindow):
         af = self._btn('auto_floor', text='Auto floor from here')
         af.setProperty('kind', 'quiet')
         g.addWidget(af, 4, 0, 1, 2)
-        self.gate_cb = QCheckBox('robot-state gate (move only in MOVE)')
-        self.gate_cb.setChecked(True)
-        self.gate_cb.setFocusPolicy(Qt.NoFocus)
-        self.gate_cb.toggled.connect(lambda on: self.b.command('gate', on))
-        g.addWidget(self.gate_cb, 5, 0, 1, 2)
-        g.addWidget(lab('workspace box  (fr3_link0, mm; floor above)', 'caption'), 6, 0, 1, 2)
-        self.box = {}
-        for r, (key, lo, hi) in enumerate((('x', *st.box_x), ('y', *st.box_y))):
-            self.box[key] = (self._field(f'{lo*1000:.0f}', self._box_changed, 60),
-                             self._field(f'{hi*1000:.0f}', self._box_changed, 60))
-            row = QHBoxLayout()
-            row.addWidget(self.box[key][0])
-            row.addWidget(lab('to', 'caption'))
-            row.addWidget(self.box[key][1])
-            row.addStretch(1)
-            g.addWidget(lab(f'{key}', 'caption'), 7 + r, 0)
-            g.addLayout(row, 7 + r, 1)
-        self.box['z'] = self._field(f'{st.box_z_max*1000:.0f}', self._box_changed, 60)
-        g.addWidget(lab('z max', 'caption'), 9, 0)
-        g.addWidget(self.box['z'], 9, 1)
 
-        g = self._group(v, 'MOTION  (position)')
+        g = self._group(v, 'STEPS')
         self.step = self._combo(C.STEP_MM, C.STEP_MM_DEFAULT,
                                 lambda t: self.b.set_param('step_m', float(t) / 1000))
         self.rot = self._combo(C.ROT_DEG, C.ROT_DEG_DEFAULT,
@@ -978,7 +987,17 @@ class MainWindow(QMainWindow):
         g.addWidget(lab('level / in-plane step  deg', 'caption'), 1, 0)
         g.addWidget(self.rot, 1, 1)
 
-        g = self._group(v, 'TRACK')
+        g = self._group(v, 'SAVED POSES  (TCP, through ALIGN\'s path)')
+        self.pose_lbls = {}
+        for r, name in enumerate(('home', 'pre_align')):
+            b = self._btn(f'teach:{name}', text=f'TEACH {name.replace("_", "-")}')
+            b.setProperty('kind', 'quiet')
+            g.addWidget(b, r, 0)
+            self.pose_lbls[name] = lab('', 'caption')
+            g.addWidget(self.pose_lbls[name], r, 1)
+
+        self._category(v, 'TRACK')
+        g = self._group(v, 'ENTRY + MARKER')
         self.entry_mm = self._spin(st.track_entry_mm, 1, 200, 1, 'track_entry_mm')
         self.entry_deg = self._spin(st.track_entry_deg, 0.5, 30, 1, 'track_entry_deg')
         self.loss = self._combo(list(logic.MARKER_LOSS_POLICIES), st.marker_loss_policy,
@@ -1005,7 +1024,8 @@ class MainWindow(QMainWindow):
         self.blind_cb.toggled.connect(lambda on: self.b.set_param('track_blind', bool(on)))
         g.addWidget(self.blind_cb, 5, 0, 1, 2)
 
-        g = self._group(v, 'GRIP')
+        self._category(v, 'GRIP')
+        g = self._group(v, 'CUBE + HAND')
         self.grip_cube = self._spin(st.grip_cube_mm, 10, 72, 0, None)   # grip_logic.max_cube_m
         self.grip_cube.valueChanged.connect(lambda x: self.b.set_param('grip_cube_mm', float(x)))
         self.grip_force = self._spin(st.grip_force_n, 5, 70, 0, None)
@@ -1015,7 +1035,8 @@ class MainWindow(QMainWindow):
             g.addWidget(lab(name, 'caption'), r, 0)
             g.addWidget(w, r, 1)
 
-        g = self._group(v, 'TELEOP')
+        self._category(v, 'TELEOP')
+        g = self._group(v, 'SESSION')
         # A block, so it is kept across launches (persist.py), unlike the
         # interlocks that are relaxed; the site lock in config/settings.yaml
         # overrides it.
@@ -1038,6 +1059,33 @@ class MainWindow(QMainWindow):
         g.addWidget(lab('A-hold pivot  mm', 'caption'), 1, 0)
         g.addWidget(self.pivot, 1, 1)
 
+        g = self._group(v, 'FORCE  (live during TELEOP)')
+        self.push_mode = self._combo(C.TELEOP_PUSH_MODES, C.TELEOP_PUSH_MODES[0],
+                                     lambda t: self.b.set_param('teleop_push_mode', t))
+        self.push_mode.setToolTip('When the push cap is on: always, only in fine mode (B) or '
+                                  'with A held, or off.')
+        self.push_n = self._spin(C.TELEOP_PUSH_N_DEFAULT, *C.TELEOP_PUSH_N_RANGE, 0, None)
+        self.push_n.setToolTip('The most the arm presses into anything: the target is cut so '
+                               'the controller\'s spring pulls at most this hard. The right '
+                               'controller vibrates harder up to it.')
+        self.push_n.valueChanged.connect(lambda x: self.b.set_param('teleop_push_n', float(x)))
+        self.stop_cb = QCheckBox('force stop: hold when pushed harder')
+        self.stop_cb.setFocusPolicy(Qt.NoFocus)
+        self.stop_cb.setToolTip('While driving, an external force over the stop holds the arm '
+                                'and drops the grip, as a fault: an impact, or a link touching '
+                                'something. Release the grip to drive again.')
+        self.stop_cb.toggled.connect(lambda on: self.b.set_param('teleop_stop_on', bool(on)))
+        self.stop_n = self._spin(C.TELEOP_STOP_N_DEFAULT, *C.TELEOP_STOP_N_RANGE, 0, None)
+        self.stop_n.valueChanged.connect(lambda x: self.b.set_param('teleop_stop_n', float(x)))
+        g.addWidget(lab('push cap', 'caption'), 0, 0)
+        g.addWidget(self.push_mode, 0, 1)
+        g.addWidget(lab('push cap  N', 'caption'), 1, 0)
+        g.addWidget(self.push_n, 1, 1)
+        g.addWidget(self.stop_cb, 2, 0, 1, 2)
+        g.addWidget(lab('force stop  N', 'caption'), 3, 0)
+        g.addWidget(self.stop_n, 3, 1)
+
+        self._category(v, 'CONTROLLER')
         g = self._group(v, 'GAINS  (numeric - pending until APPLY)')
         self.gain_edits = {}
         for r, k in enumerate(logic.GAIN_KEYS):
@@ -1049,15 +1097,7 @@ class MainWindow(QMainWindow):
             g.addWidget(e, r, 1)
             g.addWidget(lab(f'{lo:g}-{hi:g}', 'caption'), r, 2)
 
-        g = self._group(v, 'SAVED POSES  (TCP, through ALIGN\'s path)')
-        self.pose_lbls = {}
-        for r, name in enumerate(('home', 'pre_align')):
-            b = self._btn(f'teach:{name}', text=f'TEACH {name.replace("_", "-")}')
-            b.setProperty('kind', 'quiet')
-            g.addWidget(b, r, 0)
-            self.pose_lbls[name] = lab('', 'caption')
-            g.addWidget(self.pose_lbls[name], r, 1)
-
+        self._category(v, 'CAMERA + CALIBRATION')
         g = self._group(v, 'CALIBRATION  ·  hand-eye')
         self.calib_lbls = {}
         for r, k in enumerate(('source', 'frames', 'residual', 'validated', 'status')):
@@ -1077,7 +1117,8 @@ class MainWindow(QMainWindow):
         g.addWidget(self.cam_cb, 0, 0, 1, 2)
 
         if self.mock:
-            g = self._group(v, 'MOCK FAULTS  (mock cell only)')
+            self._category(v, 'MOCK')
+            g = self._group(v, 'FAULTS  (mock cell only)')
             for i, f in enumerate(('reflex', 'driver_down', 'vision_stale', 'marker_lost',
                                    'pose_jump', 'rt_dip', 'user_stop', 'push',
                                    'moveit_down', 'clear')):
@@ -1382,6 +1423,10 @@ class MainWindow(QMainWindow):
                 'grip_cube_mm': self.grip_cube.value(), 'grip_force_n': self.grip_force.value(),
                 'teleop_enabled': self.teleop_cb.isChecked(),
                 'teleop_pivot_mm': self.pivot.value(),
+                'teleop_push_mode': self.push_mode.currentText(),
+                'teleop_push_n': self.push_n.value(),
+                'teleop_stop_on': self.stop_cb.isChecked(),
+                'teleop_stop_n': self.stop_n.value(),
                 **({'gains': dict(g)} if (g := self.b.session_gains()) else {})}
 
     def _restore_settings(self):
@@ -1423,6 +1468,7 @@ class MainWindow(QMainWindow):
         combo('step_mm', self.step, 'translate step', ' mm')
         combo('rot_deg', self.rot, 'level step', ' deg')
         combo('marker_loss', self.loss, 'marker loss', '')
+        combo('teleop_push_mode', self.push_mode, 'TELEOP push cap', '')
         spin('track_entry_mm', self.entry_mm, 'TRACK entry', ' mm')
         spin('track_entry_deg', self.entry_deg, 'TRACK entry tilt', ' deg')
         spin('grip_cube_mm', self.grip_cube, 'GRIP cube', ' mm')
@@ -1430,6 +1476,15 @@ class MainWindow(QMainWindow):
         spin('marker_loss_ms', self.loss_ms, 'marker loss after', ' ms')
         spin('pose_jump_mm', self.jump, 'pose jump alarm', ' mm')
         spin('teleop_pivot_mm', self.pivot, 'TELEOP A-hold pivot', ' mm')
+        spin('teleop_push_n', self.push_n, 'TELEOP push cap', ' N')
+        spin('teleop_stop_n', self.stop_n, 'TELEOP force stop', ' N')
+        if 'teleop_stop_on' in vals:
+            on = vals['teleop_stop_on']
+            if not isinstance(on, bool):
+                skipped.append('teleop_stop_on')
+            elif on != self.stop_cb.isChecked():
+                self.stop_cb.setChecked(on)
+                changed.append('TELEOP force stop ' + ('on' if on else 'off'))
         if 'teleop_enabled' in vals:
             on = vals['teleop_enabled']
             if not isinstance(on, bool):
@@ -1487,11 +1542,14 @@ class MainWindow(QMainWindow):
 
     def _watch_drawer(self):
         kick = lambda *_: self._save_timer.start()           # noqa: E731
-        for cb in (self.target, self.tol, self.inplane, self.step, self.rot, self.loss):
+        for cb in (self.target, self.tol, self.inplane, self.step, self.rot, self.loss,
+                   self.push_mode):
             cb.currentTextChanged.connect(kick)
         for sp in (self.entry_mm, self.entry_deg, self.loss_ms, self.jump, self.grip_cube,
-                   self.grip_force):
+                   self.grip_force, self.pivot, self.push_n, self.stop_n):
             sp.valueChanged.connect(kick)
+        for box in (self.teleop_cb, self.stop_cb):
+            box.toggled.connect(kick)
         for e in (self.floor_edit, self.box['x'][0], self.box['x'][1], self.box['y'][0],
                   self.box['y'][1], self.box['z']):
             e.editingFinished.connect(kick)

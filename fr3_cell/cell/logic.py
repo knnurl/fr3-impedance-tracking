@@ -986,3 +986,21 @@ def joint_nearest_limit(q, limits):
         if nearest is None or room < nearest[1]:
             nearest = (i + 1, room)
     return nearest
+
+
+def teleop_force_params(mode, push_n, stop_on, stop_n):
+    """The drawer's TELEOP force settings as teleop_node's parameters. Any
+    mode but 'off' and 'fine + A held' caps always: an unknown one errs
+    toward the cap."""
+    return {'teleop_max_push_n': 0.0 if mode == 'off' else float(push_n),
+            'teleop_push_fine_only': mode == 'fine + A held',
+            'teleop_force_stop_n': float(stop_n) if stop_on else 0.0}
+
+
+def teleop_force_text(values):
+    """teleop_force_params' values, said: 'push cap 15 N always, force stop off'."""
+    n = values['teleop_max_push_n']
+    when = 'in fine mode or A held' if values['teleop_push_fine_only'] else 'always'
+    cap = 'push cap off' if n <= 0.0 else f'push cap {n:.0f} N {when}'
+    stop = values['teleop_force_stop_n']
+    return cap + ', force stop ' + (f'{stop:.0f} N' if stop > 0.0 else 'off')
