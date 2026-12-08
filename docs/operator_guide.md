@@ -204,14 +204,14 @@ Things to know:
   the hand to turn the tool (about the robot's axes, through the tool tip);
   click **A** to lock the tool's orientation and click it again to unlock;
   hold **A** for rotation only: the hand turns the tool and never moves the
-  pivot, which sits on the tool's axis the drawer's *A-hold pivot* (mm)
+  pivot, which sits on the tool's axis the TELEOP window's *A-hold pivot* (mm)
   ahead of the TCP, 0 for the TCP itself. A new pivot counts from the next
   grip release. The tool's turn is not boxed: it turns until a joint nears
   its limit, where the arm holds and the right controller buzzes. The arm
-  never presses into anything harder than the drawer's **push cap** (15 N,
+  never presses into anything harder than the **push cap** (15 N,
   always on by default): push the hand further and the arm stays at that
   force. The right controller buzzes steadily while the arm presses, harder
-  as it nears the cap. With the drawer's **force stop** on, a harder push
+  as it nears the cap. With the **force stop** on, a harder push
   while driving (a bump, the elbow touching something) holds the arm as a
   fault: release the grip, then squeeze again. The cap limits a steady
   press, not an impact: go slowly (fine mode) near objects. The **trigger**
@@ -228,7 +228,17 @@ Things to know:
   the gripper a little at a time; it follows the stick in short steps and
   stops where the stick left it. That is a gentle move, not a grasp: press the trigger to grip a part
   firmly. Press **Y** to start or stop an EPISODE
-  recording; the controller tells you which. In TELEOP
+  recording; the controller tells you which. **The TELEOP window** opens
+  by itself when a session starts (and from **TELEOP WINDOW ▸** beside the
+  TELEOP button, or the drawer): the state and the next step on top; DATA
+  with the speed, the lead, the wrist's lead, the Hand, the tared contact
+  force against the push cap and the force stop, the link, the headset
+  input's age and the joint nearest its limit, and the last 30 s of force
+  and lead; CONTROLS with START / END TELEOP and its own STOP NOW (Esc works
+  there too); and SETTINGS, the only place for TELEOP allowed, the A-hold
+  pivot, the push cap (always, in fine mode or A held only, or off; 5 to
+  30 N) and the force stop (off by default; 10 to 38 N), saved like the
+  drawer. Closing it only hides it. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on and ROTATE ONLY (with the pivot) while A is held. The controller vibrates at each step. While TELEOP runs, the gains, the speed
@@ -236,9 +246,9 @@ Things to know:
   hidden headset input, a tracking glitch, a recentre) holds the arm and
   shows on the banner: release the grip, then squeeze again. STOP NOW,
   PAUSE, stop-after and END TELEOP all end it, and it puts the gains back.
-  To block TELEOP, untick **TELEOP allowed** in the drawer (kept across
+  To block TELEOP, untick **TELEOP allowed** in the TELEOP window (kept across
   launches), set `teleop_allowed: false` in `fr3_cell/cell/config/settings.yaml`
-  (the site lock, which the drawer cannot override), or launch with
+  (the site lock, which the window cannot override), or launch with
   `teleop:=false`.
 - **The cell viewer** (`http://localhost:8090`, started by the launch with
   `view:=true`) shows both cameras, the wrist D405 and the stationary ZED 2i,
@@ -252,10 +262,10 @@ Things to know:
   (the robot-state gate checkbox, ON at every launch, and the workspace
   box), POSITION MOVES (ALIGN's standoff, tolerance, in-plane and Z floor,
   step sizes, TEACH buttons), TRACK (entry and marker-loss policy), GRIP
-  (cube size and force), TELEOP (allowed, the A-hold pivot, and FORCE: the
-  push cap, always, in fine mode or A held only, or off, and the force
-  stop; both live during TELEOP), CONTROLLER (numeric gains, pending until
-  APPLY), CAMERA + CALIBRATION, and in mock mode the fault injection. Its values are saved on every change to
+  (cube size and force), TELEOP (a pointer: its settings are in the TELEOP
+  window), CONTROLLER (numeric gains, pending until
+  APPLY), CAMERA + CALIBRATION, and in mock mode the fault injection. Its
+  values and the TELEOP window's are saved on every change to
   `~/.config/fr3_cell/settings.yaml` (`settings_mock.yaml` for the mock);
   delete the file to reset. The speed sliders and the gate are never
   restored: they start at their safe defaults.

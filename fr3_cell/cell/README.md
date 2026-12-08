@@ -23,7 +23,7 @@ one arm. On exit it stops tracking and hands the arm back to
 ## What is kept between launches
 
 - **Kept** in `~/.config/fr3_cell/settings.yaml` (`settings_mock.yaml` for the
-  mock): the settings drawer, saved on every change, and the last gains you
+  mock): the settings drawer and the TELEOP window's settings, saved on every change, and the last gains you
   applied. The controller starts with its yaml gains, so the panel writes
   yours back at the next FLOAT or HOLD. Delete the file to reset. Taught
   poses are in `poses.yaml` beside it.
@@ -42,9 +42,12 @@ the headset's right controller while the grip is held. Like TRACK it is
 entered only from HOLD, and nothing else writes the equilibrium or the gains
 while it runs. The caption beside the button and the READY banner give the
 next step (calibrate along +X, then left and up; then squeeze to drive).
-Three ways to block it: the drawer's **TELEOP allowed** (kept across
+The TELEOP window (`teleop_view.py`, a second window of the same process,
+never a second panel) opens when a session starts: its data, START / END
+TELEOP and STOP NOW (mirrors of the panel's own), and the TELEOP settings.
+Three ways to block it: the window's **TELEOP allowed** (kept across
 launches), `teleop_allowed: false` in `config/settings.yaml` (a site lock
-the drawer cannot override), or `fr3_cell teleop:=false` (no node at all).
+the window cannot override), or `fr3_cell teleop:=false` (no node at all).
 `fr3_cell mock:=true` starts the real `teleop_node` and `xr_bridge` against
 the mock, so the Quest can drive the fake arm.
 
@@ -77,12 +80,13 @@ limits before anything moves. A contact force change holds the descent.
 | `logic.py` | Pure decisions: what is enabled and why not, the banner, the next step, the chips, slider and preset maps |
 | `actions.py` | The commands, the stops, the recorder (REC) |
 | `view.py`, `palette.py`, `choices.py` | The Qt window; colour tokens and text sizes; selector values |
-| `persist.py` | The settings drawer, saved and restored |
+| `teleop_view.py` | The TELEOP window: the session's data, its START / STOP and the TELEOP settings |
+| `persist.py` | The settings (drawer and TELEOP window), saved and restored |
 | `state_relay.py` | The C++ `topic_tools throttle` child that relays the 1 kHz robot state at 50 Hz |
 | `grip_node.py`, `grip_logic.py` | GRIP and PLACE |
 | `mock_cell.py`, `isolate.py` | The fake cell with fault injection; the re-exec onto DDS domain 88 |
 | `mock_smoke.py` | Headless: the real ROS side and commands against the mock cell |
-| `visual.py`, `baselines/` | Five scenes rendered offscreen and compared with the baselines |
+| `visual.py`, `baselines/` | Six scenes (and the TELEOP window) rendered offscreen and compared with the baselines |
 
 ## Tests
 

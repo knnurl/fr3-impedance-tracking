@@ -147,7 +147,7 @@ the handler also takes the extra argument that versions before 10.1 pass.
   its orientation and only moves. **A held** past that locks the
   translation until it is released: the hand only turns the tool, about a
   pivot `teleop_pivot_m` along the tool's z from the TCP (0 = the TCP; the
-  panel's drawer sets it, live, and a new value counts from the next grip
+  panel's TELEOP window sets it, live, and a new value counts from the next grip
   release). Each lock change re-anchors, so nothing jumps. While A is held
   each `k_pos_tool` axis is raised to at least `teleop_lock_k_pos` (1500
   N/m), so friction leaves the TCP about a fifth as far off; the operator's
@@ -224,7 +224,7 @@ the handler also takes the extra argument that versions before 10.1 pass.
   a force over it while driving (ENGAGED or a nudge) holds the arm and
   drops the clutch as a fault: an impact, or a link touching something.
   In READY with nothing driven it stays quiet. The four force parameters
-  are live: the panel's drawer changes them mid-session.
+  are live: the panel's TELEOP window changes them mid-session.
 - **Stops by itself** and restores the gains on buzz, when the controller
   leaves ACTIVE, and on shutdown. If TRACK or a grip sequence starts during
   a session (from the command line; the panel prevents it), it stops at
