@@ -274,6 +274,38 @@ inline tf2::Vector3 lead_target(const tf2::Vector3 &p, const tf2::Vector3 &measu
     return out;
 }
 
+inline std::string newtons(double n)
+{
+    return std::to_string(static_cast<int>(std::lround(n)));
+}
+
+// The push cap: the target pulled back toward the arm, along the line to
+// it, until the controller's spring force there, |K (target - arm)| with K
+// diagonal on the target orientation's axes (as the controller builds it),
+// is at most max_n. Against an object the arm cannot follow its target, so
+// this is the most it presses, however far the hand goes. The force is
+// linear along the line, so one scale is exact.
+inline tf2::Vector3 push_target(const tf2::Vector3 &p, const tf2::Vector3 &measured,
+                                const tf2::Quaternion &q, const tf2::Vector3 &k_tool, double max_n,
+                                std::string *reason)
+{
+    const tf2::Vector3 d = p - measured;
+    const tf2::Vector3 local = tf2::quatRotate(q.inverse(), d);
+    const double f =
+        tf2::Vector3(k_tool.x() * local.x(), k_tool.y() * local.y(), k_tool.z() * local.z())
+            .length();
+    if (reason) {
+        reason->clear();
+    }
+    if (!(f > max_n)) {
+        return p;  // NaN as well: the caller's finite check holds on it
+    }
+    if (reason) {
+        *reason = "push " + newtons(f) + " N cut to " + newtons(max_n) + " N";
+    }
+    return measured + d * (max_n / f);
+}
+
 // Both limits: the box first, then the lead. The lead cut comes last, so the
 // target is never more than max_lead_m from the arm, wherever the arm is.
 // The box holds too while the arm is inside it, because the lead cut moves
@@ -508,6 +540,15 @@ struct Command
 // veto): empty to allow it, otherwise why not.
 using Veto = std::function<std::string(const tf2::Transform &)>;
 
+// Force, from the node every tick; all of it live (the panel's settings and
+// the gains in force can change mid-session).
+struct Force
+{
+    tf2::Vector3 k_pos_tool{0.0, 0.0, 0.0};  // the stiffness in force, N/m on the tool's axes
+    double max_push_n{0.0};                  // the push cap (push_target); 0 = off
+    bool push_fine_only{false};              // the cap only in fine mode or with A held
+};
+
 // One TELEOP session, from START to STOP. The node seeds it with the measured
 // pose it published at START and the XR session it saw then, and calls
 // tick() at a fixed rate with the newest frame, after its own robot-state
@@ -596,6 +637,12 @@ public:
         }
     }
     double pivot_m() const { return pivot_m_; }
+    void set_force(const Force &f) { force_ = f; }
+    // Whether the push cap cuts targets now.
+    bool push_capped() const
+    {
+        return force_.max_push_n > 0.0 && (!force_.push_fine_only || fine_ || pos_locked_);
+    }
     const tf2::Transform &last_published() const { return last_; }
 
 private:
@@ -900,7 +947,10 @@ private:
 
     // The target with every limit applied: the tilt-and-twist box around
     // START's orientation, the rotation lead, the box and the floor, the lead
-    // cap. `cut` names each that cut; boxed and boxed_q are before the leads.
+    // cap, the push cap. `cut` names each that cut; boxed and boxed_q are
+    // before the leads, so the push cut stays in the mapping as the lead cut
+    // does: a hand that outran the controller's slew in free space is caught
+    // up with, not lost.
     // With a pivot (A held), the position is not `want` but wherever puts
     // the pivot, pivot_m along the tool's z, still for the limited orientation.
     struct Limited
@@ -923,8 +973,13 @@ private:
         const tf2::Vector3 at =
             pivot ? *pivot - tf2::quatRotate(q, tf2::Vector3(0.0, 0.0, pivot_m_)) : want;
         l.boxed = box_target(at, cfg_, &box_why);
-        const tf2::Vector3 p = lead_target(l.boxed, measured_ee.getOrigin(), cfg_, &lead_why);
-        for (const std::string *part : {&box_why, &lead_why, &tilt_why, &turn_why}) {
+        tf2::Vector3 p = lead_target(l.boxed, measured_ee.getOrigin(), cfg_, &lead_why);
+        std::string push_why;
+        if (push_capped()) {
+            p = push_target(p, measured_ee.getOrigin(), q, force_.k_pos_tool, force_.max_push_n,
+                            &push_why);
+        }
+        for (const std::string *part : {&box_why, &lead_why, &push_why, &tilt_why, &turn_why}) {
             if (!part->empty()) {
                 l.cut += (l.cut.empty() ? "" : ", ") + *part;
             }
@@ -1351,6 +1406,7 @@ private:
     int a_ticks_{0};
     bool a_valid_{false};
     bool pos_locked_{false};
+    Force force_;
     double pivot_m_{0.0};
     double pending_pivot_m_{0.0};
 };

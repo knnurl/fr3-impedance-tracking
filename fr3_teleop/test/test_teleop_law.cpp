@@ -28,6 +28,7 @@ using teleop_law::check_left_up_drag;
 using teleop_law::clamp_target;
 using teleop_law::Command;
 using teleop_law::Config;
+using teleop_law::Force;
 using teleop_law::Input;
 using teleop_law::Session;
 using teleop_law::xr_axes_to_base;
@@ -2372,4 +2373,137 @@ TEST(Episode, YAsksOncePerPressAndNotFromAPressHeldThroughAFault)
     tick(s, f);
     f.y = true;
     EXPECT_TRUE(tick(s, f).episode_toggle);  // a fresh press counts
+}
+
+// --- the push cap -------------------------------------------------------------------
+
+namespace {
+
+// The commission gains: soft across the tool, stiffer along its z.
+const tf2::Vector3 kCommissionK(300.0, 300.0, 800.0);
+
+double spring_n(const tf2::Transform &eq, const tf2::Vector3 &arm, const tf2::Vector3 &k)
+{
+    const tf2::Vector3 local = tf2::quatRotate(eq.getRotation().inverse(), eq.getOrigin() - arm);
+    return tf2::Vector3(k.x() * local.x(), k.y() * local.y(), k.z() * local.z()).length();
+}
+
+Force cap15(bool fine_only = false)
+{
+    Force f;
+    f.k_pos_tool = kCommissionK;
+    f.max_push_n = 15.0;
+    f.push_fine_only = fine_only;
+    return f;
+}
+
+}  // namespace
+
+TEST(PushCap, CutsAlongTheLineToTheSpringForceOnTheToolAxes)
+{
+    const tf2::Vector3 arm(0.4, 0.0, 0.3);
+    const tf2::Quaternion down(1.0, 0.0, 0.0, 0.0);  // tool z = base -z
+    std::string why;
+    // 40 mm down = 40 mm along the tool's z at 800 N/m: 32 N, cut to 15 N.
+    const tf2::Vector3 out = teleop_law::push_target(arm + tf2::Vector3(0, 0, -0.04), arm, down,
+                                                     kCommissionK, 15.0, &why);
+    expect_near(out, arm + tf2::Vector3(0, 0, -15.0 / 800.0));
+    EXPECT_EQ(why, "push 32 N cut to 15 N");
+    // Sideways the same 40 mm is 12 N at 300 N/m: untouched.
+    const tf2::Vector3 side = arm + tf2::Vector3(0.04, 0, 0);
+    expect_near(teleop_law::push_target(side, arm, down, kCommissionK, 15.0, &why), side);
+    EXPECT_TRUE(why.empty());
+    // Diagonal: the direction is kept, and the force lands on the cap.
+    const tf2::Vector3 diag = arm + tf2::Vector3(0.05, 0.0, -0.05);
+    const tf2::Vector3 cut = teleop_law::push_target(diag, arm, down, kCommissionK, 15.0, &why);
+    EXPECT_NEAR((cut - arm).normalized().dot((diag - arm).normalized()), 1.0, 1e-12);
+    EXPECT_NEAR(spring_n(tf2::Transform(down, cut), arm, kCommissionK), 15.0, 1e-9);
+    // NaN is passed on for the caller's finite check, never turned into a number.
+    const tf2::Vector3 nan(NAN, 0.0, 0.0);
+    EXPECT_TRUE(std::isnan(teleop_law::push_target(nan, arm, down, kCommissionK, 15.0, &why).x()));
+}
+
+TEST(PushCap, PressingIntoSomethingStaysAtTheCapHoweverFarTheHandGoes)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);
+    s.set_force(cap15());
+    engaged(s, f);
+    // The arm is blocked at kArm (a table); the hand goes 0.5 m down.
+    bool saw_clamp = false;
+    const tf2::Vector3 from = f.hand;
+    Command c;
+    for (int i = 1; i <= 25; ++i) {
+        f.hand = from + xr_from_base(0, {0, 0, -0.02 * i});
+        c = tick(s, f);
+        saw_clamp = saw_clamp || c.event == E::kClampOn;
+        ASSERT_EQ(c.act, Command::Act::kPublish);
+        ASSERT_LE(spring_n(c.eq, kArm.getOrigin(), kCommissionK), 15.0 + 1e-9) << i;
+    }
+    EXPECT_NEAR(spring_n(c.eq, kArm.getOrigin(), kCommissionK), 15.0, 1e-9);
+    EXPECT_NEAR(kArm.getOrigin().z() - c.eq.getOrigin().z(), 15.0 / 800.0, 1e-9);
+    EXPECT_NE(c.reason.find("push"), std::string::npos) << c.reason;
+    EXPECT_TRUE(saw_clamp);
+}
+
+TEST(PushCap, TheCutStaysInTheMappingAsTheLeadCutDoes)
+{
+    Feed f;
+    Session s = start(f);
+    s.set_force(cap15());
+    engaged(s, f);
+    // 200 mm of hand along +X: 100 mm of target, cut to 50 mm (15 N at 300 N/m).
+    const Command c = walk(s, f, kHand + xr_from_base(0, {0.2, 0, 0}));
+    EXPECT_NEAR(c.eq.getOrigin().x() - kArm.getOrigin().x(), 0.05, 1e-9);
+    // In free space the arm follows; once it is nearly there the target is
+    // where the hand says, not 50 mm short of it.
+    const tf2::Transform caught(kArm.getRotation(), kArm.getOrigin() + tf2::Vector3(0.09, 0, 0));
+    expect_near(tick(s, f, caught).eq.getOrigin(), kArm.getOrigin() + tf2::Vector3(0.1, 0, 0));
+}
+
+TEST(PushCap, OffLeavesOnlyTheLeadCap)
+{
+    Feed f;
+    Session s = start(f);
+    Force off = cap15();
+    off.max_push_n = 0.0;
+    s.set_force(off);
+    engaged(s, f);
+    const Command c = walk(s, f, kHand + xr_from_base(0, {0, 0, -0.5}));
+    EXPECT_NEAR((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.060, 1e-9);
+    EXPECT_FALSE(s.push_capped());
+}
+
+TEST(PushCap, FineOnlyCapsInFineModeAndWithAHeldOnly)
+{
+    Feed f;
+    Session s = start(f);
+    s.set_force(cap15(true));
+    engaged(s, f);
+    EXPECT_FALSE(s.push_capped());
+    Command c = walk(s, f, kHand + xr_from_base(0, {0, 0, -0.5}));
+    EXPECT_NEAR((c.eq.getOrigin() - kArm.getOrigin()).length(), 0.060, 1e-9);  // the lead cap only
+    press_b(s, f, &c);
+    EXPECT_TRUE(s.push_capped());
+    c = walk(s, f, f.hand + xr_from_base(0, {0, 0, -0.5}));
+    EXPECT_NEAR(spring_n(c.eq, kArm.getOrigin(), kCommissionK), 15.0, 1e-9);
+    press_b(s, f);
+    EXPECT_FALSE(s.push_capped());
+    hold_a(s, f, 45);
+    ASSERT_TRUE(s.position_locked());
+    EXPECT_TRUE(s.push_capped());
+}
+
+TEST(PushCap, TheStiffnessInForceSetsTheDistance)
+{
+    // A held raises k_pos to 1500 N/m: the same 15 N is 10 mm.
+    Feed f;
+    Session s = start(f);
+    Force stiff = cap15();
+    stiff.k_pos_tool = tf2::Vector3(1500.0, 1500.0, 1500.0);
+    s.set_force(stiff);
+    engaged(s, f);
+    const Command c = walk(s, f, kHand + xr_from_base(0, {0.2, 0, 0}));
+    EXPECT_NEAR(c.eq.getOrigin().x() - kArm.getOrigin().x(), 0.01, 1e-9);
 }
