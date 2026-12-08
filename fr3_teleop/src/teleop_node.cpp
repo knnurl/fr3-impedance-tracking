@@ -173,6 +173,13 @@ struct Params
     double open_speed_mps{0.1};
     double jog_step_m{0.01};
     double lock_k_pos{1500.0};
+    // Force (live from the panel): the push cap (0 = off) and whether it is
+    // only on in fine mode or with A held; the force guard (0 = off); the
+    // external force where the right controller starts to vibrate.
+    double max_push_n{15.0};
+    bool push_fine_only{false};
+    double force_stop_n{0.0};
+    double haptic_from_n{5.0};
 };
 
 // The feedback message's code for a law event; 0 for none.
@@ -184,6 +191,28 @@ bool pivot_ok(double m)
 {
     return std::isfinite(m) && m >= 0.0 && m <= 0.5;
 }
+
+// The push cap: 0 (off), or from 5 N (joint friction alone is ~6.5 N at the
+// TCP, so less would not drive) to the controller's own 30 N ceiling.
+bool push_ok(double n)
+{
+    return n == 0.0 || (n >= 5.0 && n <= 30.0);
+}
+
+// The force guard: 0 (off), or 10 N (over the 9.7 N seen in free-space
+// teleop on 2026-12-03) to 38 N, under the robot's 40 N collision reflex.
+bool stop_ok(double n)
+{
+    return n == 0.0 || (n >= 10.0 && n <= 38.0);
+}
+
+bool haptic_from_ok(double n)
+{
+    return std::isfinite(n) && n >= 0.0 && n <= 20.0;
+}
+
+// The external force's low-pass: 10 Hz, over the estimate's noise.
+constexpr double kForceTauS = 1.0 / (2.0 * M_PI * 10.0);
 
 uint8_t feedback_code(Command::Event event)
 {
@@ -280,6 +309,19 @@ public:
             [this](franka_msgs::msg::FrankaRobotState::SharedPtr msg) {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 tf2::fromMsg(msg->o_t_ee.pose, latest_ee_);
+                // The estimated external force, the arm's push on the world,
+                // low-passed at each sample; a gap or a NaN restarts it.
+                const auto &w = msg->o_f_ext_hat_k.wrench.force;
+                const tf2::Vector3 f(w.x, w.y, w.z);
+                const auto now = std::chrono::steady_clock::now();
+                const double dt =
+                    std::chrono::duration<double>(now - latest_state_arrival_).count();
+                if (!has_state_ || !(dt > 0.0 && dt < 0.1) ||
+                    !tracking_law::finite_vec(force_filt_)) {
+                    force_filt_ = f;
+                } else {
+                    force_filt_ += (f - force_filt_) * (dt / (kForceTauS + dt));
+                }
                 has_state_ = true;
                 const auto &js = msg->measured_joint_state;
                 has_joints_ = js.position.size() >= 7 && js.velocity.size() >= 7;
@@ -292,7 +334,7 @@ public:
                     std::copy_n(js.effort.begin(), tau.size(), tau.begin());
                     buzz_nm_ = buzz_.update(tau, &buzz_joint_);
                 }
-                latest_state_arrival_ = std::chrono::steady_clock::now();
+                latest_state_arrival_ = now;
             },
             sub_options);
 
@@ -366,6 +408,9 @@ public:
         feedback_pub_ = create_publisher<TeleopFeedback>("~/feedback", rclcpp::QoS(10).reliable());
         swivel_pub_ =
             create_publisher<std_msgs::msg::Float64>(params_.swivel_topic, rclcpp::QoS(1));
+        // How hard the arm presses, 0 to 1, for the right controller's
+        // vibration; the bridge forwards it to the page.
+        haptic_pub_ = create_publisher<std_msgs::msg::Float64>("~/haptic", rclcpp::QoS(1));
         // Y: start or stop an EPISODE. The panel listens, runs it, and reports
         // started, stopped or refused on ~/feedback, as teleop's own events.
         episode_pub_ =
@@ -375,25 +420,56 @@ public:
         list_client_ = create_client<ListControllers>(
             "/controller_manager/list_controllers", rmw_qos_profile_services_default, param_group_);
 
-        // The pivot may change mid-session (the panel's drawer); anything
-        // else set at run time is read when it is used (the box at START).
+        // The pivot and the force settings may change mid-session (the
+        // panel's drawer); anything else set at run time is read when it is
+        // used (the box at START). All are checked before any is taken.
         pivot_m_.store(params_.pivot_m);
+        max_push_n_.store(params_.max_push_n);
+        push_fine_only_.store(params_.push_fine_only);
+        force_stop_n_.store(params_.force_stop_n);
+        haptic_from_n_.store(params_.haptic_from_n);
         pivot_cb_ =
             add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> &ps) {
                 rcl_interfaces::msg::SetParametersResult r;
                 r.successful = true;
+                auto number = [](const rclcpp::Parameter &p) {
+                    return p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE ? p.as_double()
+                                                                                   : NAN;
+                };
+                auto refuse = [&r](const std::string &why) {
+                    r.successful = false;
+                    r.reason = why;
+                };
                 for (const auto &p : ps) {
-                    if (p.get_name() != "teleop_pivot_m") {
-                        continue;
+                    const std::string &name = p.get_name();
+                    if (name == "teleop_pivot_m" && !pivot_ok(number(p))) {
+                        refuse("teleop_pivot_m must be a number in [0, 0.5] m");
+                    } else if (name == "teleop_max_push_n" && !push_ok(number(p))) {
+                        refuse("teleop_max_push_n must be 0 (off) or in [5, 30] N");
+                    } else if (name == "teleop_force_stop_n" && !stop_ok(number(p))) {
+                        refuse("teleop_force_stop_n must be 0 (off) or in [10, 38] N");
+                    } else if (name == "teleop_haptic_from_n" && !haptic_from_ok(number(p))) {
+                        refuse("teleop_haptic_from_n must be in [0, 20] N");
+                    } else if (name == "teleop_push_fine_only" &&
+                               p.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+                        refuse("teleop_push_fine_only must be true or false");
                     }
-                    const double m = p.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE
-                                         ? p.as_double()
-                                         : NAN;
-                    if (!pivot_ok(m)) {
-                        r.successful = false;
-                        r.reason = "teleop_pivot_m must be a number in [0, 0.5] m";
-                    } else {
-                        pivot_m_.store(m);
+                }
+                if (!r.successful) {
+                    return r;
+                }
+                for (const auto &p : ps) {
+                    const std::string &name = p.get_name();
+                    if (name == "teleop_pivot_m") {
+                        pivot_m_.store(number(p));
+                    } else if (name == "teleop_max_push_n") {
+                        max_push_n_.store(number(p));
+                    } else if (name == "teleop_force_stop_n") {
+                        force_stop_n_.store(number(p));
+                    } else if (name == "teleop_haptic_from_n") {
+                        haptic_from_n_.store(number(p));
+                    } else if (name == "teleop_push_fine_only") {
+                        push_fine_only_.store(p.as_bool());
                     }
                 }
                 return r;
@@ -537,6 +613,10 @@ private:
         get("teleop_open_speed_mps", p.open_speed_mps);
         get("teleop_gripper_jog_step_m", p.jog_step_m);
         get("teleop_lock_k_pos", p.lock_k_pos);
+        get("teleop_max_push_n", p.max_push_n);
+        get("teleop_push_fine_only", p.push_fine_only);
+        get("teleop_force_stop_n", p.force_stop_n);
+        get("teleop_haptic_from_n", p.haptic_from_n);
 
         auto positive = [](double v) { return std::isfinite(v) && v > 0.0; };
         const std::pair<const char *, double> must_be_positive[] = {
@@ -693,6 +773,15 @@ private:
         // The controller's own ceiling for k_pos_tool; 0 leaves the stiffness alone.
         if (!(p.lock_k_pos >= 0.0 && p.lock_k_pos <= 3000.0)) {
             throw std::runtime_error("teleop_lock_k_pos must be in [0, 3000] N/m");
+        }
+        if (!push_ok(p.max_push_n)) {
+            throw std::runtime_error("teleop_max_push_n must be 0 (off) or in [5, 30] N");
+        }
+        if (!stop_ok(p.force_stop_n)) {
+            throw std::runtime_error("teleop_force_stop_n must be 0 (off) or in [10, 38] N");
+        }
+        if (!haptic_from_ok(p.haptic_from_n)) {
+            throw std::runtime_error("teleop_haptic_from_n must be in [0, 20] N");
         }
         if (!(p.grasp_empty_m < p.open_width_m)) {
             throw std::runtime_error("teleop_grasp_empty_m must be under teleop_open_width_m");
@@ -1101,6 +1190,15 @@ private:
         const teleop_law::Input now = latest_input();
         session_.emplace(cfg, seed, now.xr_session, now.space_resets, hand_closed);
         stiff_ = false;
+        stiff_in_force_ = false;
+        {
+            // Zero for the force: what the estimate reads now, the arm still
+            // and touching nothing (START holds it), the Hand's load included.
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            force_tare_ = force_filt_;
+        }
+        retare_ = false;
+        haptic_level_ = 0.0;
         {
             std::lock_guard<std::mutex> hand_lock(hand_mutex_);
             jog_stalled_ = false;
@@ -1141,6 +1239,12 @@ private:
         session_.reset();
         cancel_hand();
         publish_swivel(0.0);  // the elbow holds now, not at the controller's timeout
+        if (haptic_level_ > 0.0) {
+            std_msgs::msg::Float64 still;
+            still.data = 0.0;
+            haptic_pub_->publish(still);
+            haptic_level_ = 0.0;
+        }
         {
             std::lock_guard<std::mutex> status_lock(status_mutex_);
             yaw_deg_ = NAN;  // nothing from the last session lingers on the panel
@@ -1151,6 +1255,8 @@ private:
             fine_ = "-";
             position_ = "-";
             pivot_now_m_ = NAN;
+            force_n_ = NAN;
+            push_capped_ = false;
         }
         if (!was_active && !restore_) {
             if (!starting_) {
@@ -1236,7 +1342,10 @@ private:
                 return no;
             };
             session_->set_pivot(pivot_m_.load());  // the law applies it with the grip released
+            const tf2::Vector3 contact = contact_force();
+            session_->set_force(force_now(contact));
             c = session_->tick(latest_input(), *measured, veto);
+            send_haptic(contact.length());
             if (c.act != Command::Act::kNone) {
                 publish_equilibrium(c.eq);
             }
@@ -1253,6 +1362,9 @@ private:
             const bool locked = session_->position_locked();
             if (locked != stiff_ && params_.lock_k_pos > 0.0) {
                 stiff_ = locked;
+                if (locked) {
+                    stiff_in_force_ = true;  // the cap counts it now; softer only once it is
+                }
                 const double k = params_.lock_k_pos;
                 set_stiffness(locked ? tf2::Vector3(std::max(k_pos_axes_.x(), k),
                                                     std::max(k_pos_axes_.y(), k),
@@ -1317,6 +1429,7 @@ private:
             fine_ = session_->fine() ? "on" : "off";
             position_ = session_->position_locked() ? "locked" : "on";
             pivot_now_m_ = session_->pivot_m();
+            push_capped_ = session_->push_capped();
         }
         const std::string reason = !fault_.empty() ? fault_ : c.reason;
         set_state(mode_name(mode), reason,
@@ -1332,6 +1445,61 @@ private:
         swivel_pub_->publish(m);
         std::lock_guard<std::mutex> lock(status_mutex_);
         swivel_rps_ = rps;
+    }
+
+    // ── force ───────────────────────────────────────────────────────────
+
+    // The external force since the tare, filtered: the arm's push on the
+    // world, N, base frame. A gripper result re-tares first.
+    tf2::Vector3 contact_force()
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (retare_.exchange(false)) {
+            force_tare_ = force_filt_;
+        }
+        return force_filt_ - force_tare_;
+    }
+
+    // What the law needs this tick. The stiffness is the higher one while
+    // the A-hold's may still be in force, so the cap never counts on a
+    // softer spring than the controller has.
+    teleop_law::Force force_now(const tf2::Vector3 &contact) const
+    {
+        teleop_law::Force f;
+        f.k_pos_tool = k_pos_axes_;
+        if (stiff_in_force_ && params_.lock_k_pos > 0.0) {
+            const double k = params_.lock_k_pos;
+            f.k_pos_tool = tf2::Vector3(std::max(k_pos_axes_.x(), k), std::max(k_pos_axes_.y(), k),
+                                        std::max(k_pos_axes_.z(), k));
+        }
+        f.max_push_n = max_push_n_.load();
+        f.push_fine_only = push_fine_only_.load();
+        f.stop_n = force_stop_n_.load();
+        f.contact_n = contact;
+        return f;
+    }
+
+    // The right controller's vibration: 0 under haptic_from_n, rising to 1
+    // at the push cap (or 15 N with the cap off). 20 Hz while there is any,
+    // and one 0 when it ends.
+    void send_haptic(double force_n)
+    {
+        const double from = haptic_from_n_.load();
+        const double cap = max_push_n_.load();
+        const double full = cap > from ? cap : std::max(from + 1.0, 15.0);
+        const double level =
+            std::isfinite(force_n) ? std::clamp((force_n - from) / (full - from), 0.0, 1.0) : 0.0;
+        const int every = std::max(1, static_cast<int>(std::lround(0.05 / params_.period_s)));
+        const bool due = ++haptic_ticks_ >= every;
+        if ((level > 0.0 && due) || (level == 0.0 && haptic_level_ > 0.0)) {
+            std_msgs::msg::Float64 m;
+            m.data = level;
+            haptic_pub_->publish(m);
+            haptic_ticks_ = 0;
+            haptic_level_ = level;
+        }
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        force_n_ = force_n;
     }
 
     // ── the speed ───────────────────────────────────────────────────────
@@ -1362,11 +1530,14 @@ private:
     // speed (one client, served in order), so STOP's restore comes after it.
     void set_stiffness(const tf2::Vector3 &k)
     {
-        auto done = [this](std::shared_future<rcl_interfaces::msg::SetParametersResult> f) {
+        const bool soft = !stiff_;
+        auto done = [this, soft](std::shared_future<rcl_interfaces::msg::SetParametersResult> f) {
             const auto result = f.get();
             if (!result.successful) {
                 RCLCPP_WARN(get_logger(), "The controller refused the stiffness: %s",
                             result.reason.c_str());
+            } else if (soft) {
+                stiff_in_force_ = false;
             }
         };
         std::lock_guard<std::mutex> lock(speed_mutex_);
@@ -1590,6 +1761,8 @@ private:
                           error.empty() ? std::string("the Franka Hand did not finish") : error);
             return;
         }
+        // A part picked up or let go changes the load the estimate reads.
+        retare_ = true;
         if (!hand_closing_) {
             hand_state_ = "open";
             send_feedback(TeleopFeedback::GRIPPER_OPENED, "");
@@ -1773,6 +1946,12 @@ private:
         // In force during a session (a new one waits for the grip's release), else as set.
         add("pivot_mm",
             num((std::isfinite(pivot_now_m_) ? pivot_now_m_ : pivot_m_.load()) * 1000.0, 0));
+        add("force_n", std::isfinite(force_n_) ? num(force_n_, 1) : "-");
+        // The cap cutting now (0 when off, or fine-only and not fine or A held).
+        add("push_cap_n", num(push_capped_ ? max_push_n_.load() : 0.0, 0));
+        add("max_push_n", num(max_push_n_.load(), 0));
+        add("push_fine_only", push_fine_only_.load() ? "true" : "false");
+        add("force_stop_n", num(force_stop_n_.load(), 0));
         status_pub_->publish(msg);
     }
 
@@ -1802,7 +1981,14 @@ private:
     rclcpp::AsyncParametersClient::SharedPtr param_client_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr swivel_pub_;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr episode_pub_;
-    std::atomic<double> pivot_m_{0.0};  // A held: the pivot, as the panel last set it
+    std::atomic<double> pivot_m_{0.0};      // A held: the pivot, as the panel last set it
+    std::atomic<double> max_push_n_{15.0};  // the force settings, as the panel last set them
+    std::atomic<bool> push_fine_only_{false};
+    std::atomic<double> force_stop_n_{0.0};
+    std::atomic<double> haptic_from_n_{5.0};
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr haptic_pub_;
+    int haptic_ticks_{0};       // the tick's: since the last haptic message
+    double haptic_level_{0.0};  // the tick's: the last level sent
     rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr pivot_cb_;
     std::mutex speed_mutex_;  // guards speed_future_: the tick sets it, STOP waits on it
     std::shared_future<rcl_interfaces::msg::SetParametersResult> speed_future_;
@@ -1841,6 +2027,9 @@ private:
     std::array<double, 7> latest_q_{};
     std::array<double, 7> latest_dq_{};
     bool has_joints_{false};
+    tf2::Vector3 force_filt_{0.0, 0.0, 0.0};  // the external force, low-passed
+    tf2::Vector3 force_tare_{0.0, 0.0, 0.0};  // its zero: START, then each gripper result
+    std::atomic<bool> retare_{false};
     std::chrono::steady_clock::time_point latest_state_arrival_;
 
     std::atomic<bool> active_{false};
@@ -1853,7 +2042,8 @@ private:
     Session::Mode last_mode_{Session::Mode::kCalibrateX};
     std::string fault_;
     tf2::Vector3 k_pos_axes_{0.0, 0.0, 0.0};
-    bool stiff_{false};  // the A-hold stiffness is in force; the tick's
+    std::atomic<bool> stiff_in_force_{false};  // the A-hold's may be in force (asked, not undone)
+    bool stiff_{false};                        // the A-hold stiffness is in force; the tick's
     tf2::Vector3 k_rot_axes_{0.0, 0.0, 0.0};
 
     std::mutex status_mutex_;
@@ -1869,6 +2059,8 @@ private:
     double swivel_rps_{0.0};     // the last swivel rate sent to the controller
     std::string position_{"-"};  // A held: locked (rotation only); on; - outside a session
     double pivot_now_m_{NAN};    // the pivot the law uses; NaN outside a session
+    double force_n_{NAN};        // the external force since the tare; NaN outside a session
+    bool push_capped_{false};    // the push cap is cutting targets now
 };
 
 int main(int argc, char **argv)

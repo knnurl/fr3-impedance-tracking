@@ -188,12 +188,15 @@ class Cell(Node):
         self.max_rot_lead = 0.0                  # largest angle(eq, wrist) seen on arrival, deg
         self.eq = None
         self.eq_count = 0
+        self.f_ext = np.zeros(3)                 # the last external force reported
         self.eq_log = []                         # (t, target, quat, frame_id, arm at arrival)
         self.raw_log = []                        # (t, the hand target before the limits, frame)
         self.max_lead = 0.0                      # largest |eq - arm| seen on arrival
         self.state_on = True
         self.nan_pose = False                    # report a non-finite position
         self.buzz_nm = 0.0
+        self.wall_z = None                       # a table: the arm cannot go below it
+        self.f_extra = np.zeros(3)               # an external force besides the table, N
         self.t_last = time.monotonic()
         self.q = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]   # FR3 ready pose
         self.dq = [0.0] * 7
@@ -248,6 +251,12 @@ class Cell(Node):
                 gap = self.xd[i] - self.ee[i]
                 if abs(gap) > band:
                     self.ee[i] = self.xd[i] - math.copysign(band, gap)
+            # On the table the spring presses the arm into it: the estimate
+            # reads that push (the arm's on the world), as the FR3's does.
+            f_ext = self.f_extra.copy()
+            if self.wall_z is not None and self.ee[2] <= self.wall_z:
+                self.ee[2] = self.wall_z
+                f_ext[2] += min(0.0, k[2] * (self.xd[2] - self.ee[2]))
             if self.rot_on and self.eq_q is not None:
                 # The controller slews its orientation; the wrist sticks until
                 # the spring beats friction, as for position.
@@ -257,6 +266,7 @@ class Cell(Node):
                 if math.radians(quat_angle_deg(self.qd, self.quat)) > band:
                     self.quat = list(q_toward(self.qd, self.quat, band))
             ee, on = self.ee.copy(), self.state_on
+            self.f_ext = f_ext
             q, dq = list(self.q), list(self.dq)
         if not on:
             return
@@ -269,6 +279,8 @@ class Cell(Node):
             state.o_t_ee.pose.position.x = math.nan
         o = state.o_t_ee.pose.orientation
         o.x, o.y, o.z, o.w = self.quat
+        w = state.o_f_ext_hat_k.wrench.force
+        w.x, w.y, w.z = map(float, f_ext)
         tau = [0.2, -21.0, 0.4, 14.0, 0.6, 2.1, 0.1]
         tau[0] += self.buzz_nm * math.sin(2 * math.pi * 40.0 * time.monotonic())
         state.measured_joint_state.effort = tau
@@ -534,6 +546,9 @@ class Operator(Node):
         self.start = self.create_client(Trigger, '/teleop_node/start_teleop')
         self.stop = self.create_client(Trigger, '/teleop_node/stop_teleop')
         self.params = self.create_client(SetParameters, '/teleop_node/set_parameters')
+        self.haptics = []                        # the right controller's vibration levels
+        self.create_subscription(Float64, '/teleop_node/haptic',
+                                 lambda m: self.haptics.append(m.data), 10)
 
     def _episode(self, _):
         self.episode_asks += 1
@@ -1419,6 +1434,60 @@ def main():
         time.sleep(0.3)
         check('Y asks the panel for an EPISODE, once per press', op.episode_asks == n_asks + 1,
               f'{op.episode_asks - n_asks} asks')
+
+        # Force. The push cap from the yaml, the force since START's tare.
+        def set_teleop(name, value):
+            req = SetParameters.Request()
+            req.parameters = [Parameter(name, value=value).to_parameter_msg()]
+            fut = op.params.call_async(req)
+            wait_for(fut.done, 5)
+            return fut.done() and fut.result().results[0].successful
+
+        cap = PARAMS['teleop_max_push_n']
+        check(f'status: the push cap {cap:.0f} N in force, the force near 0',
+              wait_for(lambda: op.status.get('push_cap_n') == f'{cap:.0f}'
+                       and abs(float(op.status.get('force_n', 'nan'))) < 1.0, 1),
+              str({k: op.status.get(k) for k in ('push_cap_n', 'force_n', 'force_stop_n')}))
+        check('a push cap under 5 N is refused live', not set_teleop('teleop_max_push_n', 3.0))
+        # A table 10 mm under the arm, and the hand goes 150 mm down (75 of target).
+        with cell.lock:
+            cell.wall_z = cell.ee[2] - 0.010
+        n_haptic = len(op.haptics)
+        grip(True)
+        move([0.0, 0.0, -0.15], 1.5)
+        time.sleep(1.0)
+        with cell.lock:
+            pressed = -cell.f_ext[2]
+        check(f'pressing into a table, the arm pushes at most the {cap:.0f} N cap',
+              cap - 1.0 < pressed <= cap + 0.3, f'{pressed:.1f} N')
+        force_n = float(op.status.get('force_n', 'nan'))
+        check('the status reads the push; the right controller vibrates at full',
+              abs(force_n - pressed) < 1.0 and len(op.haptics) > n_haptic
+              and op.haptics[-1] > 0.95, f'{force_n:.1f} N, levels {op.haptics[n_haptic:][-3:]}')
+        grip(False)
+        time.sleep(0.5)
+        with cell.lock:
+            cell.wall_z = None
+        check('released: the push is gone and the vibration stops',
+              op.haptics[-1] == 0.0 and abs(float(op.status.get('force_n', 'nan'))) < 1.0,
+              f'last level {op.haptics[-1]}, {op.status.get("force_n")} N')
+        # The guard, switched on live: a 25 N hit while driving holds and drops the clutch.
+        check('the force guard is switched on live at 20 N',
+              set_teleop('teleop_force_stop_n', 20.0))
+        grip(True)
+        time.sleep(0.2)
+        k = len(op.events)
+        with cell.lock:
+            cell.f_extra = np.array([25.0, 0.0, 0.0])
+        check('a 25 N hit while driving: a hold, a fault, the clutch dropped',
+              event_after(k, TeleopFeedback.FAULT, 1.0)
+              and wait_for(lambda: mode() == 'ready', 1)
+              and 'pushing' in op.status.get('reason', ''), op.status.get('reason', ''))
+        with cell.lock:
+            cell.f_extra = np.zeros(3)
+        grip(False)
+        set_teleop('teleop_force_stop_n', 0.0)
+        time.sleep(0.2)
 
         grip(True)
         time.sleep(0.3)

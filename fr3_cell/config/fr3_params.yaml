@@ -174,6 +174,12 @@
     teleop_open_speed_mps: 0.1          # m/s, as grip_node's move
     teleop_gripper_jog_step_m: 0.01     # m at full stick; the left grip held, its stick's x moves the fingers in steps (right opens), the next when the last is done, in proportion to the push; (0, 0.02]
     teleop_lock_k_pos: 1500.0           # N/m; while A is held (rotation only) each k_pos_tool axis is at least this (= track_k_pos_tool), the operator's back at the unlock; 0 = off; [0, 3000]
+    # Force (the panel's TELEOP settings change these live). The push cap cuts the target so the controller's
+    # spring force toward it, |K (target - arm)|, stays under max_push_n: the most the arm presses into anything.
+    teleop_max_push_n: 15.0             # N; 0 = off, else [5, 30] (friction alone ~6.5 N; the controller's own cap 30 N)
+    teleop_push_fine_only: false        # true: the cap only in fine mode (B) or with A held
+    teleop_force_stop_n: 0.0            # N; the force guard: the external force over it while driving holds and drops the clutch; 0 = off, else [10, 38] (reflex 40 N)
+    teleop_haptic_from_n: 5.0           # N; the right controller vibrates from here, full at the cap; [0, 20] (at-rest bias 1-2.5 N, free-space teleop p99 6 N)
 
     # --- GRIP (cell/grip_node.py) ------------------------------------------
     # The panel's GRIP grips a marked cube with the Franka Hand on the
