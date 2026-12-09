@@ -217,15 +217,17 @@ Things to know:
   press, not an impact: go slowly (fine mode) near objects. The **trigger**
   closes the gripper on whatever is between the fingers, and the next press
   opens it; STOP NOW never opens it. Flick the **right stick** up for a
-  faster arm and down for a slower one (0.025 to 0.30 m/s, 0.10 at every
-  START), and press **B** for fine mode, where the arm moves a quarter as far per
+  faster arm and down for a slower one (five speeds: 0.05, 0.10, 0.15, 0.20
+  and 0.30 m/s, 0.10 at every START); hold it up or down to keep stepping,
+  one speed every 0.4 s. Press **B** for fine mode, where the arm moves a quarter as far per
   hand movement. Push the **right stick** sideways to swing the elbow with
   the tool held still, to clear an obstacle or a joint limit. The **left
   stick** nudges the tool, grip held or not: up and down along the tool's
   own axis (up backs it away from the fingertips: straight up with the tool
   pointing down), sideways to twist it about that axis. Hold the **left
-  grip** and push the left stick sideways to open (right) or close (left)
-  the gripper a little at a time; it follows the stick in short steps and
+  grip** and push the left stick up or down to move the tool straight up or
+  down (the robot's z, whatever the tool's tilt), or sideways to open (right)
+  or close (left) the gripper a little at a time; it follows the stick in short steps and
   stops where the stick left it. That is a gentle move, not a grasp: press the trigger to grip a part
   firmly. Press **Y** to start or stop an EPISODE
   recording; the controller tells you which. **The TELEOP window** opens
@@ -241,7 +243,9 @@ Things to know:
   drawer. The contact force is shown large, amber from 80 % of the cap and
   AT CAP at it. **CAMERAS ▸** extends the window with both camera views
   (wrist D405 and cell ZED 2i, from the same streams as the cell viewer);
-  **CAMERAS ◂** folds them away, and the choice is kept. Closing it only hides it. In TELEOP
+  **CAMERAS ◂** folds them away, and the choice is kept. JOINTS shows each
+  joint's angle and where it sits between its limits, amber within 16° of
+  one. Closing it only hides it. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on and ROTATE ONLY (with the pivot) while A is held. The controller vibrates at each step. While TELEOP runs, the gains, the speed

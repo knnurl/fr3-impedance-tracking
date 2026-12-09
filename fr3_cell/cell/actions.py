@@ -445,6 +445,7 @@ class Cell:
             s.dq_max = max((abs(v) for v in dq[:7]), default=None)
             s.errors, s.last_errors = tuple(errs), tuple(last)
             s.joint_room = logic.joint_nearest_limit(q[:7], limits)
+            s.joints = logic.joint_table(q[:7], limits)
         s.controllers = n.controller_states()
         ctl = logic.controller(s)
         self._imp_active = ctl == 'impedance'

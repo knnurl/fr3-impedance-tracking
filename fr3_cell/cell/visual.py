@@ -153,7 +153,12 @@ def scenes():
                                       'push_fine_only': 'false', 'force_stop_n': '0'},
                            'teleop_link': {'connected': 'true', 'rate_hz': '90.0',
                                            'rtt_p50_ms': '1.9'},
-                           'teleop_link_age': 0.4}),
+                           'teleop_link_age': 0.4,
+                           # FR3 limits (deg); J4 31 deg from its upper limit, as joint_room
+                           'joints': ((2.1, -157.1, 157.1), (-24.6, -100.4, 100.4),
+                                      (-1.3, -167.7, 167.7), (-34.2, -175.2, -3.6),
+                                      (0.8, -165.4, 165.4), (98.7, 30.5, 260.7),
+                                      (44.9, -173.4, 173.4))}),
             fhist=series(150, lambda x: (2.0 + 10 * max(0.0, x - 0.6), 4.0 + 10 * x)),
             thist=series(300, lambda x: (1.5 + 11 * max(0.0, x - 0.6) / 0.4,
                                          3.0 + 11 * max(0.0, x - 0.6) / 0.4)),

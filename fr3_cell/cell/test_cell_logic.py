@@ -613,6 +613,14 @@ def test_teleop_readout_says_when_the_cap_is_off_or_waiting():
     assert r['force_n'] is None and r['input_ms'] is None and r['push_text'] == 'push cap —'
 
 
+def test_joint_table_is_degrees_with_the_limits():
+    rows = L.joint_table([0.0, math.pi / 2], [(-math.pi, math.pi), (0.0, math.pi)])
+    assert [list(r) for r in rows] == [pytest.approx([0.0, -180.0, 180.0]),
+                                       pytest.approx([90.0, 0.0, 180.0])]
+    assert L.joint_table([0.1], None) == ((pytest.approx(5.7296, abs=1e-3), None, None),)
+    assert L.joint_table(None, [(0, 1)]) is None
+
+
 def test_teleop_only_from_hold():
     assert L.enable(holding_for_teleop(), ST)['teleop'].ok
     s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})

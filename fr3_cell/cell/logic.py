@@ -161,6 +161,7 @@ class Snap:
     force: tuple = None                 # o_f_ext_hat_k force, N
     dq_max: float = None                # largest |joint velocity|, rad/s
     joint_room: tuple = None            # (joint number, degrees to its nearer limit)
+    joints: tuple = None                # per joint (deg, lower limit deg, upper limit deg)
     errors: tuple = ()                  # current_errors flags that are set
     last_errors: tuple = ()             # last_motion_errors flags that are set
     # controller manager: {name: state}, None when it has not answered lately
@@ -1017,6 +1018,20 @@ def joint_nearest_limit(q, limits):
         if nearest is None or room < nearest[1]:
             nearest = (i + 1, room)
     return nearest
+
+
+def joint_table(q, limits):
+    """Each joint as (degrees, lower limit, upper limit) in degrees, the
+    limits None where unknown; None without positions."""
+    if not q:
+        return None
+    limits = list(limits or [])
+    rows = []
+    for i, qi in enumerate(q):
+        lo, hi = limits[i] if i < len(limits) else (None, None)
+        rows.append((math.degrees(qi), None if lo is None else math.degrees(lo),
+                     None if hi is None else math.degrees(hi)))
+    return tuple(rows)
 
 
 def teleop_force_params(mode, push_n, stop_on, stop_n):

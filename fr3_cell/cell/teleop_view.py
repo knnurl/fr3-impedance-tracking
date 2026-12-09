@@ -62,7 +62,7 @@ class TeleopForceBar(QWidget):
         super().__init__()
         self.ctrl_n = ctrl_n
         self.force, self.cap, self.stop = None, None, None
-        self.setMinimumHeight(64)
+        self.setMinimumHeight(70)
 
     def set(self, force, cap, stop):
         if (force, cap, stop) != (self.force, self.cap, self.stop):
@@ -101,7 +101,7 @@ class TeleopForceBar(QWidget):
             p.setPen(tone)
             p.drawText(QRectF(0, 44, self.NUM_W - 34, 18), Qt.AlignRight, 'AT CAP')
 
-        x0, w, y, h = self.NUM_W, self.width() - self.NUM_W - 4, 10, 24
+        x0, w, y, h = self.NUM_W, self.width() - self.NUM_W - 4, 16, 24
 
         def px(v):
             return x0 + min(max(v, 0.0) / FORCE_FULL_N, 1.0) * w
@@ -121,7 +121,62 @@ class TeleopForceBar(QWidget):
             p.drawLine(QPointF(x, y - 4), QPointF(x, y + h + 4))
             p.setFont(f)
             p.setPen(QColor(T['ink'] if strong else T['muted']))
-            p.drawText(QRectF(x - 40, y + h + 5, 80, 18), Qt.AlignHCenter, f'{name} {v:.0f}')
+            # ctrl above the bar, so it never runs into a stop or cap just below it
+            ly = y - 18 if name == 'ctrl' else y + h + 5
+            p.drawText(QRectF(x - 40, ly, 80, 16), Qt.AlignHCenter, f'{name} {v:.0f}')
+
+
+class JointsView(QWidget):
+    """Each joint's angle, and where it sits between its limits: a bar per
+    joint, amber within warn_deg of a limit."""
+
+    ROW_H = 22
+
+    def __init__(self, warn_deg):
+        super().__init__()
+        self.warn_deg = warn_deg
+        self.rows = None
+        self.setMinimumHeight(7 * self.ROW_H + 4)
+
+    def set(self, rows):
+        if rows != self.rows:
+            self.rows = rows
+            self.update()
+
+    def near(self, row):
+        deg, lo, hi = row
+        return lo is not None and hi is not None and min(deg - lo, hi - deg) <= self.warn_deg
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        f = QFont(MONO_FONT)
+        f.setPixelSize(M)
+        p.setFont(f)
+        bx = 120
+        bw = self.width() - bx - 4
+        for i in range(7):
+            y = 2 + i * self.ROW_H
+            row = self.rows[i] if self.rows and i < len(self.rows) else None
+            near = row is not None and self.near(row)
+            p.setPen(QColor(T['muted']))
+            p.drawText(QRectF(0, y, 30, self.ROW_H), Qt.AlignVCenter | Qt.AlignLeft, f'J{i + 1}')
+            p.setPen(QColor(T['amber'] if near else T['ink'] if row else T['off_ink']))
+            p.drawText(QRectF(30, y, bx - 38, self.ROW_H), Qt.AlignVCenter | Qt.AlignRight,
+                       '—' if row is None else f'{row[0]:+.1f}°')
+            by, bh = y + self.ROW_H / 2 - 4, 8
+            p.fillRect(QRectF(bx, by, bw, bh), QColor(T['sunken']))
+            if row is None or row[1] is None or row[2] is None or row[2] <= row[1]:
+                continue
+            deg, lo, hi = row
+            frac = min(max((deg - lo) / (hi - lo), 0.0), 1.0)
+            warn = self.warn_deg / (hi - lo) * bw   # the amber ends: within warn_deg of a limit
+            p.fillRect(QRectF(bx, by, warn, bh), QColor(T['line']))
+            p.fillRect(QRectF(bx + bw - warn, by, warn, bh), QColor(T['line']))
+            x = bx + frac * bw
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T['amber'] if near else T['ink']))
+            p.drawRoundedRect(QRectF(x - 3, by - 3, 6, bh + 6), 2, 2)
 
 
 class TeleopWindow(QWidget):
@@ -154,6 +209,7 @@ class TeleopWindow(QWidget):
         side.setSpacing(10)
         side.addWidget(self._build_controls())
         side.addWidget(self._build_settings())
+        side.addWidget(self._build_joints())
         side.addStretch(1)
         sw = QWidget()
         sw.setFixedWidth(340)
@@ -263,6 +319,12 @@ class TeleopWindow(QWidget):
             sec.v.addWidget(view)
             self.cam_views[name] = view
         sec.v.addStretch(1)
+        return sec
+
+    def _build_joints(self):
+        sec = Section('JOINTS  ·  deg, between the limits')
+        self.joints = JointsView(self.st.joint_warn_deg)
+        sec.v.addWidget(self.joints)
         return sec
 
     def _mirror(self, name, text, height):
@@ -441,6 +503,7 @@ class TeleopWindow(QWidget):
         set_text(self.prompt_lbl, prompt)
         self.prompt_lbl.setStyleSheet(f'color: {T["amber"] if fault else T["muted"]};')
 
+        self.joints.set(s.joints)
         tiles, frac = logic.teleop_tiles(s, st)
         jr = s.joint_room
         vals = {'speed': tiles['speed'][0], 'hand': tiles['hand'][0],

@@ -352,6 +352,17 @@ def test_the_teleop_window_shows_the_force_against_the_cap(make):
     assert (tw.force_bar.force, tw.force_bar.cap, tw.force_bar.stop) == (12.4, 15.0, None)
 
 
+def test_the_teleop_window_shows_each_joint_and_which_are_near_a_limit(make):
+    jv = make('teleop')[0].teleop_win.joints
+    assert len(jv.rows) == 7 and jv.rows[3][0] == -34.2
+    near = [i + 1 for i, r in enumerate(jv.rows) if jv.near(r)]
+    assert near == []                              # J4 has 31 deg, the warning is at 16
+    jv.set(jv.rows[:3] + ((-10.0, -175.2, -3.6),) + jv.rows[4:])
+    assert [i + 1 for i, r in enumerate(jv.rows) if jv.near(r)] == [4]
+    jv.set(((5.0, None, None),))                   # limits unknown: never amber
+    assert not jv.near(jv.rows[0])
+
+
 def test_the_teleop_window_shows_nothing_without_a_session(make):
     w, _b = make('idle')
     tw = w.teleop_win
