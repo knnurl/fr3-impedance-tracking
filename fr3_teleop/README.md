@@ -2,9 +2,17 @@
 
 Quest 2 teleoperation on the [impedance controller](../fr3_mating_controllers/):
 the right controller's motion drives the controller's equilibrium, through a
-clutch, so the arm follows the hand while the grip is held. Work in progress:
-position only; orientation and the gripper come later. Not yet run on a
-Quest.
+clutch, so the arm follows the hand, in position and orientation, while the
+grip is held. The trigger opens and closes the Franka Hand. Position,
+orientation and the gripper have run on the arm with a Quest 2 over USB. The
+newer controls (speed levels, base-z moves, the push cap, contact
+vibration) have been tested against the mock cell and the tests only.
+
+![The panel's TELEOP window](../docs/images/teleop_window.png)
+
+The cell panel's TELEOP window opens with a session: live numbers, contact
+force against the push cap, the session and force settings, the joints, and
+a side bar with both camera views.
 
 ```
 Quest Browser page --WebSocket--> xr_bridge --XrInput--> teleop_node --equilibrium--> controller
@@ -71,6 +79,8 @@ Reads a bag REC wrote and writes `BAG_metrics/report.md` with two plots:
   robot-time gaps between state rows.
 
 ## The page (`web/`)
+
+![The page while streaming](../docs/images/teleop_page.png)
 
 Plain HTML, CSS and JavaScript, served by `xr_bridge`; no build step and
 nothing fetched from the internet.

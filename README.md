@@ -5,8 +5,10 @@ Cartesian impedance control and vision tracking for the **Franka Research 3
 A 1 kHz Cartesian impedance controller holds the arm compliantly; a vision
 node estimates the pose of a marked part from the wrist camera; a tracking
 node streams the controller's equilibrium so the arm follows the part; and a
-PySide6 operator panel drives all of it, one button press per motion. The
-panel also runs against a mock cell, so you can try it without a robot.
+PySide6 operator panel drives all of it, one button press per motion. A
+Meta Quest 2 can also drive the arm by hand through the same controller
+(teleoperation). The panel also runs against a mock cell, so you can try it
+without a robot.
 
 ![The cell panel while tracking](docs/images/panel_tracking.png)
 
@@ -31,6 +33,14 @@ panel also runs against a mock cell, so you can try it without a robot.
   the torque ladder PRE-FLIGHT, FLOAT, HOLD, SETPOINT, TRACK; GRIP and PLACE
   with the Franka Hand; gain presets; taught poses; rosbag recording; a
   STOP NOW that is always in the same place.
+- **Quest 2 teleoperation** (`fr3_teleop`): a WebXR page in the Quest
+  Browser streams the controllers to `xr_bridge`, and `teleop_node` (100 Hz)
+  moves the controller's equilibrium while the grip is held. Position and
+  orientation through a clutch, the Franka Hand on the trigger, five speeds
+  and an elbow swivel on the right stick, small moves on the left stick, a
+  push cap and contact vibration. It clamps to the workspace box and floor,
+  and holds the arm on stale input and near the joint limits. The panel's
+  TELEOP window shows the session and holds its settings.
 - **Mock cell**: a fake robot, controller manager, MoveIt and vision on an
   isolated DDS domain, with fault injection, for trying the panel and for
   the tests.
@@ -59,7 +69,11 @@ panel also runs against a mock cell, so you can try it without a robot.
 **Status.** This is research code, run on one FR3 cell. The impedance
 ladder (FLOAT, HOLD, SETPOINT), TRACK of a hand-moved marked cube, GRIP,
 PLACE AT B and the controller's joint-limit wall have run on the arm. The
-marker-free depth estimator runs in shadow (reporting) mode only.
+marker-free depth estimator runs in shadow (reporting) mode only. Quest 2
+teleoperation of position and orientation, with the trigger gripper, has run
+on the arm over USB. The newer teleop controls (speed levels, base-z moves,
+the push cap, contact vibration, the TELEOP window's joint -/+) have been
+tested against the mock cell and the test suites only.
 
 ## Architecture
 
@@ -107,6 +121,7 @@ setpoints while TRACK or GRIP runs. More in
 | [`fr3_tracking/`](fr3_tracking/) | `tracking_node` (vision tracking on the impedance controller) and `state_recorder` (1 kHz robot-state CSV) |
 | [`roscam/`](roscam/) | Vision: `cam_pub`, `vision_standalone`, the part estimator, `depth_checked`, `handeye_calib` |
 | [`object_pose_cpp/`](object_pose_cpp/) | The part estimator in C++, as a Python extension |
+| [`fr3_teleop/`](fr3_teleop/) | Quest 2 teleoperation: the WebXR page, `xr_bridge`, `teleop_node` and `teleop_metrics` |
 | [`fr3_cell/`](fr3_cell/) | The cell: launch file, parameters, DDS profile, hand-eye file, part files, the operator panel, mock cell, scripts, offline vision tools |
 | [`hardware/camera_mount/`](hardware/camera_mount/) | The D405 wrist mount (STEP, CC BY 4.0, see below) |
 | `docker/` | A container that runs the mock panel |
@@ -175,6 +190,33 @@ workspace, and defines `fr3_preflight`. The panel tour, the commissioning
 ladder and the stop semantics are in
 [docs/operator_guide.md](docs/operator_guide.md).
 
+## Teleoperation with a Quest 2
+
+The Quest Browser opens a page that `xr_bridge` serves, over USB (`adb
+reverse`) or over Wi-Fi with https. The panel's **TELEOP** button starts
+`teleop_node`. A two-drag calibration lines the headset up with the robot,
+then the arm follows the right controller while its grip is held. Setup,
+controls and every limit are in [fr3_teleop/README.md](fr3_teleop/README.md).
+The first session with the arm is in [docs/teleop_bringup.md](docs/teleop_bringup.md).
+
+![The panel's TELEOP window: live numbers, contact force against the push cap, settings and joints](docs/images/teleop_window.png)
+
+The TELEOP window opens with the session. It shows speed, lead, link and
+contact force against the push cap, with 30 s plots. It also holds the
+session and force settings (live during TELEOP), the joints with their room
+to the limits (-/+ 2 deg steps in position mode), and a side bar with the
+wrist D405 and cell ZED 2i views. STOP NOW and Esc work from either window.
+
+![The Quest page while streaming](docs/images/teleop_page.png)
+
+The Quest page while streaming: what is connected, the link rate and round
+trip, the last event, and the steps to drive.
+
+The panel screenshots here are rendered from fixed scenes by
+[`fr3_cell/cell/visual.py`](fr3_cell/cell/visual.py), the panel's visual
+regression test. The page screenshot is from `page_smoke.py` with a fake
+headset.
+
 ## Tests
 
 ```bash
@@ -199,6 +241,8 @@ their own DDS domains.
 | [docs/controller.md](docs/controller.md) | The Cartesian impedance controller |
 | [docs/tracking.md](docs/tracking.md) | `tracking_node`: the tracking law, holds and stops |
 | [docs/perception.md](docs/perception.md) | Vision: capture, ArUco, filtering, the part estimator |
+| [docs/teleop_bringup.md](docs/teleop_bringup.md) | First teleop session with a headset and the arm: the stages and what each must show |
+| [fr3_teleop/README.md](fr3_teleop/README.md) | Quest 2 teleoperation: running it, the page, the bridge, `teleop_node`'s controls and limits |
 | [docs/architecture.md](docs/architecture.md) | Nodes, topics, services and how they fit together |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |
 
