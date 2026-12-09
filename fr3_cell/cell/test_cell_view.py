@@ -459,3 +459,27 @@ def test_a_camera_that_is_down_says_so(make, monkeypatch):
     assert _until(lambda: tw.cam_lbls['wrist'].text() == 'no stream')
     assert tw.cam_views['wrist'].text().startswith('no stream')
     tw.cam_btn.click()
+
+
+def test_the_joint_steps_send_the_panels_command_in_position_mode(make):
+    w, b = make('idle')                           # POSITION, idle, MoveIt up
+    tw = w.teleop_win
+    tw.open()
+    w.render()
+    btn = tw.joints.jog_btns['jog:4:+']
+    assert btn.state == 'idle' and btn.text() == '+'
+    btn.click()
+    tw.joints.jog_btns['jog:2:-'].click()
+    assert b.names() == ['jog:4:+', 'jog:2:-']
+    assert 'position mode' in tw.jog_txt.text() and 'now:' not in tw.jog_txt.text()
+
+
+def test_the_joint_steps_are_blocked_under_impedance_and_say_why(make):
+    w, b = make('teleop')
+    tw = w.teleop_win
+    btn = tw.joints.jog_btns['jog:4:+']
+    assert btn.state == 'blocked' and 'RELEASE' in btn.toolTip()
+    assert 'RELEASE' in tw.jog_txt.text()
+    btn.click()
+    assert 'jog:4:+' not in b.names()
+    assert 'J4 +2 deg: not available' in w.log_box.toPlainText()

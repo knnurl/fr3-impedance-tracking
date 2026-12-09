@@ -596,3 +596,66 @@ def test_no_pivot_is_sent_outside_teleop():
     c._follow_pivot()
     time.sleep(0.05)
     assert node.sent == []
+
+
+# ---- the TELEOP window's joint -/+ ---------------------------------------------
+
+class _JogNode:
+    """Joints, limits, FK and execution, recorded."""
+
+    def __init__(self, q, tcp_z=0.30, mode=MOVE):
+        self.q, self.tcp_z, self.mode, self.age = list(q), tcp_z, mode, 0.0
+        self.gate_edges, self.halts, self.moves, self.fks = 0, 0, [], []
+        self.last_cmd = {}
+
+    def robot_mode(self):
+        return (self.mode, self.age)
+
+    def arm_joints(self):
+        return list(self.q)
+
+    def joint_limits(self):
+        return [(-2.8, 2.8)] * 7, 'test'
+
+    def fk_tcp(self, qs):
+        self.fks.append(qs)
+        return [__import__('numpy').array([0.45, 0.0, self.tcp_z])] * len(qs), None
+
+    def move_joints(self, goal, seconds):
+        self.moves.append((goal, seconds))
+        return True, 'executed'
+
+
+def _jogger(node, controller='arm', floor_m=0.10):
+    g = _gui(node)
+    g.st = logic.load_settings(actions.HERE / 'config' / 'settings.yaml')
+    g.params = types.SimpleNamespace(floor_m=floor_m, speed_pct=20.0)
+    g.controller = lambda: controller
+    g.stopped = g.abort = True
+    g.jog_joint = types.MethodType(actions.Cell.jog_joint, g)
+    return g
+
+
+def test_a_joint_step_moves_that_joint_only_and_checks_the_tcp_first():
+    import math
+    n = _JogNode([0.1] * 7)
+    ok, msg = _jogger(n).jog_joint(3, +1)
+    assert ok and msg == 'executed'
+    (goal, secs), = n.moves
+    assert goal[3] == pytest.approx(0.1 + math.radians(logic.JOG_STEP_DEG))
+    assert goal[:3] + goal[4:] == [0.1] * 6
+    assert len(n.fks[0]) == 2                     # the middle and the end were checked
+    assert secs >= logic.JOG_MIN_S
+
+
+@pytest.mark.parametrize('case, node_kw, jog_kw, want', [
+    ('near its limit', dict(q=[0.0] * 3 + [2.8 - 0.1] + [0.0] * 3), {}, 'from its limit'),
+    ('below the floor', dict(q=[0.0] * 7, tcp_z=0.05), {}, 'below the floor'),
+    ('impedance active', dict(q=[0.0] * 7), dict(controller='impedance'), 'not active'),
+    ('robot not in MOVE', dict(q=[0.0] * 7, mode=IDLE), {}, 'REFUSING'),
+])
+def test_a_joint_step_is_refused_and_says_why(case, node_kw, jog_kw, want):
+    n = _JogNode(**node_kw)
+    ok, msg = _jogger(n, **jog_kw).jog_joint(3, +1)
+    assert not ok and want in msg, case
+    assert n.moves == []

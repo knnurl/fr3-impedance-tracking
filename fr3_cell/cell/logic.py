@@ -528,6 +528,9 @@ def enable(s, st):
                                      arm, gate, (taught, f'"{name}" is not taught yet '
                                                  '- TEACH it in settings')])
 
+    # The TELEOP window's joint +/-: position mode, as the saved poses.
+    en['jog'] = _first([idle, state, err, (s.moveit_up, 'MoveIt is down'), arm, gate])
+
     stationary = s.dq_max is not None and s.dq_max <= st.stationary_rad_s
     en['preflight'] = _first([
         idle, state, err, (ctl is not None, 'the controller manager does not answer'),
@@ -1032,6 +1035,38 @@ def joint_table(q, limits):
         rows.append((math.degrees(qi), None if lo is None else math.degrees(lo),
                      None if hi is None else math.degrees(hi)))
     return tuple(rows)
+
+
+# One joint's +/- in the TELEOP window: a position-mode step through the arm
+# controller (actions.jog_joint), never under impedance.
+JOG_STEP_DEG = 2.0           # per press
+JOG_MARGIN_DEG = 5.0         # no step ends closer than this to a limit, unless it backs out
+JOG_RATE_RPS = 0.5           # at 100 % motion speed; the slider's position ceiling applies
+JOG_MIN_S = 0.5              # the shortest step: a smooth start and stop
+
+
+def jog_goal(q, index, delta_rad, limits):
+    """(goal joints, None) with joint `index` (0-based) moved by delta_rad,
+    or (None, why not): it must end JOG_MARGIN_DEG inside its limits, unless
+    it is already closer and the step takes it further from the limit."""
+    if not q or not 0 <= index < len(q) or q[index] is None:
+        return None, 'no joint positions yet'
+    if not limits or index >= len(limits) or limits[index] is None:
+        return None, 'its limits are unknown'
+    lo, hi = limits[index]
+    m = math.radians(JOG_MARGIN_DEG)
+    goal = list(q)
+    goal[index] = q[index] + delta_rad
+    if not lo + m <= goal[index] <= hi - m:
+        if min(goal[index] - lo, hi - goal[index]) <= min(q[index] - lo, hi - q[index]):
+            return None, (f'would end {math.degrees(min(goal[index] - lo, hi - goal[index])):.1f}'
+                          f' deg from its limit (the margin is {JOG_MARGIN_DEG:g})')
+    return goal, None
+
+
+def jog_seconds(delta_rad, velocity_scale):
+    """How long one step takes at the motion speed slider's velocity scale."""
+    return max(JOG_MIN_S, abs(delta_rad) / (JOG_RATE_RPS * max(velocity_scale, 1e-3)))
 
 
 def teleop_force_params(mode, push_n, stop_on, stop_n):

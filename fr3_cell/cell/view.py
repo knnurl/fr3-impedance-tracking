@@ -62,6 +62,9 @@ TEXT = {
     'release': 'RELEASE  →  arm controller', 'apply_gains': 'APPLY GAINS',
     'recover': 'RECOVER', 'stop_now': 'STOP NOW', 'pause': 'PAUSE',
     'stop_after': 'stop after\ncurrent move',
+    # the TELEOP window's joint -/+ (teleop_view.JointsView)
+    **{f'jog:{j}:{sign}': f'J{j} {sign}{logic.JOG_STEP_DEG:g} deg'
+       for j in range(1, 8) for sign in '+-'},
 }
 # One plain key per button, pressed like a click (blocked, confirm and
 # pending all behave the same). Never while typing in a field or with a

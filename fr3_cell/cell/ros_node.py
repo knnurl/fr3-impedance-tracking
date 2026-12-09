@@ -42,8 +42,10 @@ from franka_msgs.msg import FrankaRobotState
 from franka_msgs.srv import SetForceTorqueCollisionBehavior, SetLoad
 from geometry_msgs.msg import Pose, PoseStamped
 from lifecycle_msgs.msg import TransitionEvent
+from builtin_interfaces.msg import Duration
 from moveit_msgs.action import ExecuteTrajectory
-from moveit_msgs.srv import GetCartesianPath
+from moveit_msgs.msg import RobotTrajectory
+from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters, SetParametersAtomically
 from rclpy.action import ActionClient
@@ -54,6 +56,7 @@ from fr3_teleop.msg import TeleopFeedback
 from std_msgs.msg import Empty, Header, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
+from trajectory_msgs.msg import JointTrajectoryPoint
 
 import core
 from core import (COLLISION_TORQUE_NM, COLLISION_WRENCH, CONTACT_TORQUE_NM,
@@ -202,6 +205,7 @@ class CellNodeBase(Node):
                                        '/compute_cartesian_path')
         self.exec_ac = ActionClient(self, ExecuteTrajectory,
                                     '/execute_trajectory')
+        self.fk_cli = self.create_client(GetPositionFK, '/compute_fk')   # the joint jog's check
         # MoveIt's TrajectoryExecutionManager subscribes here and calls
         # stopExecution() on "stop" - this halts a trajectory MID-motion,
         # unlike cancelling the action goal which can let it run out.
@@ -346,6 +350,55 @@ class CellNodeBase(Node):
             j = self._joints
         return {} if j is None else dict(zip(j[0], j[1]))
 
+    def arm_joints(self):
+        """fr3_joint1..7 in order (rad), or None until all are seen."""
+        j = self.joints()
+        return None if any(n not in j for n in FR3_JOINTS) else [j[n] for n in FR3_JOINTS]
+
+    def fk_tcp(self, qs):
+        """(TCP positions in the base frame for each joint vector in qs, None)
+        from MoveIt's /compute_fk, or (None, why). Worker only: it blocks."""
+        if not self.fk_cli.wait_for_service(timeout_sec=3.0):
+            return None, 'compute_fk unavailable (is MoveIt up?)'
+        out = []
+        for q in qs:
+            req = GetPositionFK.Request()
+            req.header.frame_id = self.base
+            req.fk_link_names = [self.tcp]
+            req.robot_state.joint_state.name = list(FR3_JOINTS)
+            req.robot_state.joint_state.position = [float(v) for v in q]
+            fut = self.fk_cli.call_async(req)
+            if not self._wait(fut, 5.0) or fut.result() is None:
+                return None, 'compute_fk did not answer'
+            r = fut.result()
+            if r.error_code.val != 1 or not r.pose_stamped:
+                return None, f'compute_fk error code {r.error_code.val}'
+            pt = r.pose_stamped[0].pose.position
+            out.append(np.array([pt.x, pt.y, pt.z]))
+        return out, None
+
+    def move_joints(self, goal_q, seconds):
+        """A joint-space step from where the arm is to goal_q (fr3_joint1..7),
+        starting and ending at rest, over `seconds`, through MoveIt's
+        execution (so STOP NOW halts it as any move). Returns (ok, message)."""
+        start = self.arm_joints()
+        if start is None:
+            return False, 'no joint states yet'
+        traj = RobotTrajectory()
+        jt = traj.joint_trajectory
+        jt.joint_names = list(FR3_JOINTS)
+        whole = int(seconds)
+        jt.points = [
+            JointTrajectoryPoint(positions=[float(v) for v in start], velocities=[0.0] * 7,
+                                 time_from_start=Duration(sec=0, nanosec=0)),
+            JointTrajectoryPoint(positions=[float(v) for v in goal_q], velocities=[0.0] * 7,
+                                 time_from_start=Duration(
+                                     sec=whole, nanosec=int((seconds - whole) * 1e9)))]
+        self.last_cmd = {'joints_before': self.joints(), 'goal_joints': list(goal_q)}
+        ok, msg = run_resumable(lambda: self._execute(traj), lambda: self.gate_edges, None)
+        self.last_cmd['joints_after'] = self.joints()
+        return ok, msg
+
     def marker(self):
         """Fresh marker measurement in the camera optical frame, or None if
         missing, stale or not transformable.
@@ -466,6 +519,10 @@ class CellNodeBase(Node):
             pt.velocities = [v / slowdown for v in pt.velocities]
             pt.accelerations = [a / slowdown ** 2 for a in pt.accelerations]
 
+        return self._execute(traj)
+
+    def _execute(self, traj):
+        """Run a planned RobotTrajectory through MoveIt's execution; blocks."""
         if not self.exec_ac.wait_for_server(timeout_sec=3.0):
             return False, 'execute_trajectory unavailable'
         goal = ExecuteTrajectory.Goal()

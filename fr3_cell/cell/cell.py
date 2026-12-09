@@ -145,6 +145,9 @@ class LiveBackend:
             c.run(name, c.start_align, name)
         elif name.startswith('goto:'):
             c.run(name, c.goto_pose, name.split(':', 1)[1])
+        elif name.startswith('jog:'):                 # jog:<joint 1-7>:<+|->
+            _, joint, sign = name.split(':')
+            c.run(name, c.jog_joint, int(joint) - 1, 1 if sign == '+' else -1)
         elif name.startswith('teach:'):
             c.run(name, c.teach, name.split(':', 1)[1])
         elif name in runs:

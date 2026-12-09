@@ -245,7 +245,12 @@ Things to know:
   (wrist D405 and cell ZED 2i, from the same streams as the cell viewer);
   **CAMERAS ◂** folds them away, and the choice is kept. JOINTS shows each
   joint's angle and where it sits between its limits, amber within 16° of
-  one. Closing it only hides it. In TELEOP
+  one, with **−** and **+** to step that joint 2° at MOTION SPEED. Those are
+  position-mode moves through the arm controller (POSITION only, never in
+  TORQUE or TELEOP; RELEASE first): a step must end 5° inside the joint's
+  limits (unless it backs out), and MoveIt's kinematics must keep the TCP in
+  the workspace box and above the floor at its middle and end, or it is
+  refused and says why. STOP NOW halts it. Closing it only hides it. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on and ROTATE ONLY (with the pivot) while A is held. The controller vibrates at each step. While TELEOP runs, the gains, the speed

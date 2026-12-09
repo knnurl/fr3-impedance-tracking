@@ -126,25 +126,24 @@ class TeleopForceBar(QWidget):
             p.drawText(QRectF(x - 40, ly, 80, 16), Qt.AlignHCenter, f'{name} {v:.0f}')
 
 
-class JointsView(QWidget):
-    """Each joint's angle, and where it sits between its limits: a bar per
-    joint, amber within warn_deg of a limit."""
+class JointBar(QWidget):
+    """One joint: its number, its angle, and where it sits between its limits."""
 
-    ROW_H = 22
-
-    def __init__(self, warn_deg):
+    def __init__(self, number, warn_deg):
         super().__init__()
-        self.warn_deg = warn_deg
-        self.rows = None
-        self.setMinimumHeight(7 * self.ROW_H + 4)
+        self.number, self.warn_deg = number, warn_deg
+        self.row = None
+        self.setMinimumHeight(24)
 
-    def set(self, rows):
-        if rows != self.rows:
-            self.rows = rows
+    def set(self, row):
+        if row != self.row:
+            self.row = row
             self.update()
 
-    def near(self, row):
-        deg, lo, hi = row
+    def near(self):
+        if self.row is None:
+            return False
+        deg, lo, hi = self.row
         return lo is not None and hi is not None and min(deg - lo, hi - deg) <= self.warn_deg
 
     def paintEvent(self, _e):
@@ -153,30 +152,62 @@ class JointsView(QWidget):
         f = QFont(MONO_FONT)
         f.setPixelSize(M)
         p.setFont(f)
-        bx = 120
-        bw = self.width() - bx - 4
+        h = self.height()
+        row, near = self.row, self.near()
+        p.setPen(QColor(T['muted']))
+        p.drawText(QRectF(0, 0, 30, h), Qt.AlignVCenter | Qt.AlignLeft, f'J{self.number}')
+        p.setPen(QColor(T['amber'] if near else T['ink'] if row else T['off_ink']))
+        p.drawText(QRectF(30, 0, 72, h), Qt.AlignVCenter | Qt.AlignRight,
+                   '—' if row is None else f'{row[0]:+.1f}°')
+        bx, bw = 112, self.width() - 112 - 2
+        by, bh = h / 2 - 4, 8
+        p.fillRect(QRectF(bx, by, bw, bh), QColor(T['sunken']))
+        if row is None or row[1] is None or row[2] is None or row[2] <= row[1]:
+            return
+        deg, lo, hi = row
+        warn = self.warn_deg / (hi - lo) * bw   # the ends within warn_deg of a limit
+        p.fillRect(QRectF(bx, by, warn, bh), QColor(T['line']))
+        p.fillRect(QRectF(bx + bw - warn, by, warn, bh), QColor(T['line']))
+        x = bx + min(max((deg - lo) / (hi - lo), 0.0), 1.0) * bw
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T['amber'] if near else T['ink']))
+        p.drawRoundedRect(QRectF(x - 3, by - 3, 6, bh + 6), 2, 2)
+
+
+class JointsView(QWidget):
+    """J1-J7: each joint's angle between its limits (amber within warn_deg of
+    one), with - and + buttons that step it logic.JOG_STEP_DEG in position
+    mode. button(name, text) makes a button that sends the panel's command."""
+
+    def __init__(self, warn_deg, button):
+        super().__init__()
+        self.rows = None
+        self.bars, self.jog_btns = [], {}
+        g = QGridLayout(self)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(6)
+        g.setVerticalSpacing(3)
         for i in range(7):
-            y = 2 + i * self.ROW_H
-            row = self.rows[i] if self.rows and i < len(self.rows) else None
-            near = row is not None and self.near(row)
-            p.setPen(QColor(T['muted']))
-            p.drawText(QRectF(0, y, 30, self.ROW_H), Qt.AlignVCenter | Qt.AlignLeft, f'J{i + 1}')
-            p.setPen(QColor(T['amber'] if near else T['ink'] if row else T['off_ink']))
-            p.drawText(QRectF(30, y, bx - 38, self.ROW_H), Qt.AlignVCenter | Qt.AlignRight,
-                       '—' if row is None else f'{row[0]:+.1f}°')
-            by, bh = y + self.ROW_H / 2 - 4, 8
-            p.fillRect(QRectF(bx, by, bw, bh), QColor(T['sunken']))
-            if row is None or row[1] is None or row[2] is None or row[2] <= row[1]:
-                continue
-            deg, lo, hi = row
-            frac = min(max((deg - lo) / (hi - lo), 0.0), 1.0)
-            warn = self.warn_deg / (hi - lo) * bw   # the amber ends: within warn_deg of a limit
-            p.fillRect(QRectF(bx, by, warn, bh), QColor(T['line']))
-            p.fillRect(QRectF(bx + bw - warn, by, warn, bh), QColor(T['line']))
-            x = bx + frac * bw
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(T['amber'] if near else T['ink']))
-            p.drawRoundedRect(QRectF(x - 3, by - 3, 6, bh + 6), 2, 2)
+            bar = JointBar(i + 1, warn_deg)
+            self.bars.append(bar)
+            g.addWidget(bar, i, 0)
+            for col, (sign, text) in enumerate((('-', '−'), ('+', '+'))):
+                b = button(f'jog:{i + 1}:{sign}', text)
+                b.setFixedSize(34, 24)
+                g.addWidget(b, i, 1 + col)
+                self.jog_btns[b.name] = b
+        g.setColumnStretch(0, 1)
+
+    def set(self, rows):
+        self.rows = rows
+        for i, bar in enumerate(self.bars):
+            bar.set(rows[i] if rows and i < len(rows) else None)
+
+    def near(self, row):
+        """Whether a (deg, lo, hi) row is within warn_deg of a limit."""
+        bar = JointBar(0, self.bars[0].warn_deg)
+        bar.row = row
+        return bar.near()
 
 
 class TeleopWindow(QWidget):
@@ -323,8 +354,11 @@ class TeleopWindow(QWidget):
 
     def _build_joints(self):
         sec = Section('JOINTS  ·  deg, between the limits')
-        self.joints = JointsView(self.st.joint_warn_deg)
+        self.joints = JointsView(self.st.joint_warn_deg,
+                                 lambda name, text: ActionButton(name, self.m, text))
         sec.v.addWidget(self.joints)
+        self.jog_txt = lab('', 'caption', wrap=True)
+        sec.v.addWidget(self.jog_txt)
         return sec
 
     def _mirror(self, name, text, height):
@@ -504,6 +538,12 @@ class TeleopWindow(QWidget):
         self.prompt_lbl.setStyleSheet(f'color: {T["amber"] if fault else T["muted"]};')
 
         self.joints.set(s.joints)
+        e = logic.enable(s, st).get('jog', logic.Enable(False, 'unknown'))
+        for name, btn in self.joints.jog_btns.items():
+            btn.show_state('pending' if name in self.m.pending or s.busy == name else
+                           'idle' if e.ok else 'blocked', e.why)
+        set_text(self.jog_txt, f'−/+ {logic.JOG_STEP_DEG:g}° per press, in position mode at '
+                 'MOTION SPEED' + ('' if e.ok else f'   ·   now: {e.why}'))
         tiles, frac = logic.teleop_tiles(s, st)
         jr = s.joint_room
         vals = {'speed': tiles['speed'][0], 'hand': tiles['hand'][0],

@@ -621,6 +621,35 @@ def test_joint_table_is_degrees_with_the_limits():
     assert L.joint_table(None, [(0, 1)]) is None
 
 
+def test_a_joint_step_ends_inside_its_limits_less_the_margin():
+    lim = [(-1.0, 1.0)] * 7
+    q = [0.0] * 7
+    goal, why = L.jog_goal(q, 3, math.radians(2), lim)
+    assert why is None and goal[3] == pytest.approx(math.radians(2)) and goal[:3] == q[:3]
+    near = [0.0] * 3 + [1.0 - math.radians(6)] + [0.0] * 3   # 6 deg of room
+    assert L.jog_goal(near, 3, math.radians(2), lim)[1].startswith('would end 4.0 deg')
+    assert L.jog_goal(near, 3, -math.radians(2), lim)[1] is None     # away from it
+    inside = [0.0] * 3 + [1.0 - math.radians(3)] + [0.0] * 3  # already inside the margin
+    assert L.jog_goal(inside, 3, -math.radians(2), lim)[1] is None   # backing out is allowed
+    assert L.jog_goal(inside, 3, math.radians(2), lim)[1] is not None
+    assert L.jog_goal(None, 3, 0.03, lim)[1] == 'no joint positions yet'
+    assert L.jog_goal(q, 3, 0.03, None)[1] == 'its limits are unknown'
+
+
+def test_a_joint_step_takes_longer_at_a_slower_motion_speed():
+    d = math.radians(2)
+    assert L.jog_seconds(d, 1.0) == L.JOG_MIN_S                     # short: the floor
+    assert L.jog_seconds(d, 0.05) == pytest.approx(d / (L.JOG_RATE_RPS * 0.05))
+    assert L.jog_seconds(d, 0.0) > 10                               # never divides by 0
+
+
+def test_the_joint_steps_are_position_mode_only():
+    assert L.enable(position(), ST)['jog'].ok
+    assert 'RELEASE' in L.enable(torque(), ST)['jog'].why
+    assert not L.enable(position(moveit_up=False), ST)['jog'].ok
+    assert not L.enable(position(busy='translate'), ST)['jog'].ok
+
+
 def test_teleop_only_from_hold():
     assert L.enable(holding_for_teleop(), ST)['teleop'].ok
     s = holding_for_teleop(controllers={L.ARM: 'active', L.IMP: 'inactive'})

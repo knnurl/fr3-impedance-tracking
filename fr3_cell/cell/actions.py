@@ -1180,6 +1180,41 @@ class Cell:
             self.load_calib(quiet=True)
         return ok, msg
 
+    def jog_joint(self, index, sign):
+        """One joint (0-based index) one logic.JOG_STEP_DEG step, sign +1 or
+        -1, in position mode: it ends inside its limits less the margin, and
+        MoveIt's FK keeps the TCP in the workspace box and above the floor at
+        the step's middle and end. Worker only."""
+        p = self.params
+        blk = self.robot_block()
+        if blk is not None:
+            return False, f'REFUSING: {blk[0]}'
+        if self.controller() != 'arm':
+            return False, f'{core.ARM_CONTROLLER} is not active'
+        name = f'J{index + 1} {sign * logic.JOG_STEP_DEG:+g} deg'
+        q = self.n.arm_joints()
+        limits, _src = self.n.joint_limits()
+        delta = math.radians(sign * logic.JOG_STEP_DEG)
+        goal, why = logic.jog_goal(q, index, delta, limits)
+        if why:
+            return False, f'BLOCKED: {name}: {why}'
+        mid = [(a + b) / 2.0 for a, b in zip(q, goal)]
+        tcps, why = self.n.fk_tcp([mid, goal])
+        if why:
+            return False, f'BLOCKED: {name}: {why}'
+        for tcp in tcps:
+            why = logic.in_box(tcp, self.st, p.floor_m)
+            if why:
+                return False, f'BLOCKED: {name} would put the TCP {why}'
+        self.stopped = self.abort = False
+        scale = logic.speed_position(p.speed_pct, self.st)['velocity_scale']
+        secs = logic.jog_seconds(delta, scale)
+        ok, msg = self.n.move_joints(goal, secs)
+        self.say(f'{name}  -> {msg}')
+        self.trace({'rec': 'jog_joint', 'joint': index + 1, 'deg': sign * logic.JOG_STEP_DEG,
+                    'seconds': secs, 'ok': ok, 'msg': msg, **self.n.last_cmd})
+        return ok, msg
+
     def teach(self, name):
         pos, Rt = self.n.tcp_pose()
         doc = load_poses()
