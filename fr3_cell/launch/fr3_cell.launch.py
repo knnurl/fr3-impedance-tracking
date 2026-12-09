@@ -148,7 +148,9 @@ def generate_launch_description():
                                           'built) or python (the reference); same poses'),
         DeclareLaunchArgument('capture_fps', default_value='15',
                               description='D405 capture rate in realsense mode; '
-                                          '/aruco/pose is published at this rate'),
+                                          '/aruco/pose and the viewer\'s wrist stream run '
+                                          'at this rate (30 for a smoother viewer; '
+                                          'capture_latency_s was measured at 15)'),
         DeclareLaunchArgument('start_panel', default_value='true',
                               description='run the cell panel (fr3_cell/cell/cell.py) '
                                           'as part of this launch'),
@@ -316,6 +318,10 @@ def _vision(context):
         # DDS; encoded only while someone watches. Must match view_cameras
         # in fr3_params.yaml.
         'stream_port': WRIST_STREAM_PORT if arg('view') == 'true' else 0,
+        # Every captured frame, so capture_fps:=30 gives the viewer 30. The
+        # capture bounds the rate; a cap AT the frame rate drops each frame
+        # that arrives a little early (17 of 30 measured), so it sits above.
+        'stream_max_hz': 2.0 * float(arg('capture_fps')),
     }
     notes = []
     if source == 'standalone':
