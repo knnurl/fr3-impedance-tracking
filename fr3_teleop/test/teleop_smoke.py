@@ -113,8 +113,9 @@ OPERATOR_SLEW = 0.05                         # what the fake controller starts w
 OPERATOR_ZETA = 1.0                          # above the teleop cap on purpose
 TELEOP_SLEW = PARAMS['teleop_setpoint_slew_mps']
 TELEOP_SLEW_RPS = PARAMS['teleop_setpoint_slew_rps']
-SPEED_STEP = PARAMS['teleop_speed_step_mps']
-SPEED_MAX = PARAMS['teleop_speed_max_mps']
+SPEED_LEVELS = PARAMS['teleop_speed_levels_mps']
+SPEED_MAX = SPEED_LEVELS[-1]
+SPEED_REPEAT_S = PARAMS['teleop_speed_repeat_s']
 FINE_SCALE = PARAMS['teleop_fine_scale']
 SWIVEL_MAX = PARAMS['teleop_swivel_max_rps']
 SCALE = PARAMS['teleop_scale']
@@ -1311,7 +1312,7 @@ def main():
         check('B again: the normal scale', event_after(k, TeleopFeedback.FINE_OFF)
               and wait_for(lambda: op.status.get('fine') == 'off', 1), str(op.status.get('fine')))
 
-        slower = TELEOP_SLEW - SPEED_STEP
+        slower = SPEED_LEVELS[SPEED_LEVELS.index(TELEOP_SLEW) - 1]
         check("status: the speed starts at START's", op.status.get('speed_mps')
               == f'{TELEOP_SLEW:.3f}', str(op.status.get('speed_mps')))
         k = len(op.events)
@@ -1324,7 +1325,18 @@ def main():
               and wait_for(lambda: op.status.get('speed_mps') == f'{slower:.3f}', 1.0),
               f'slew {ctl.slew()}, rps {ctl.slew_rps()}, status {op.status.get("speed_mps")}')
         k = len(op.events)
-        for _ in range(round((SPEED_MAX - slower) / SPEED_STEP) + 1):  # the ceiling, one more
+        with hs.lock:                            # held up: a step now, then one per repeat
+            hs.stick = -0.9
+        time.sleep(SPEED_REPEAT_S * 1.5)
+        held = ctl.slew()
+        with hs.lock:
+            hs.stick = 0.0
+        time.sleep(0.15)
+        check('the stick held up steps again after a repeat',
+              abs(held - SPEED_LEVELS[SPEED_LEVELS.index(TELEOP_SLEW) + 1]) < 1e-9,
+              f'slew {held}')
+        k = len(op.events)
+        for _ in range(len(SPEED_LEVELS)):       # flicks to the ceiling, then one more
             flick(-1)
         check('up past START to the ceiling, then a limit, never faster',
               event_after(k, TeleopFeedback.SPEED_LIMIT)

@@ -487,7 +487,7 @@ TEST(Swivel, ParametersAreValidated)
 {
     Swivel sw;
     EXPECT_EQ(validate_swivel(sw, 25.0, 0.1, 0.5), "");
-    sw.max_rps = 0.6;
+    sw.max_rps = 1.6;
     EXPECT_NE(validate_swivel(sw, 25.0, 0.1, 0.5), "");
     sw = Swivel{};
     sw.lead_max_rad = 0.0;

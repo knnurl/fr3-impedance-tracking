@@ -120,7 +120,7 @@ from the left stick.
   zero: a sender must keep sending, and silence stops the elbow.
 - **From where the arm is.** Each swivel starts with `q_0` set to the
   measured joints; after it, `q_0` stays where the swivel left it.
-- **Bounded.** The rate is capped at `swivel_max_rps` (0.45 in the yaml). A step that
+- **Bounded.** The rate is capped at `swivel_max_rps` (1.35 in the yaml). A step that
   would take any joint deeper inside `swivel_margin_rad` (0.2) of a limit is
   refused (a step back out is allowed), and so is one that would put `q_0`
   more than `swivel_lead_max_rad` (0.15) from the measured joints, so a
@@ -249,7 +249,7 @@ set be rejected.
 | `k_rot_tool` | `[10, 10, 20]` Nm/rad (tool roll, pitch, yaw) | each 0 to 300 | live |
 | `damping_ratio` | `1.0` | 0.1 to 2.0 (keep at or below 1.0) | live |
 | `nullspace_stiffness` | `5.0` Nm/rad | 0 to 50 | live |
-| `swivel_max_rps`, `swivel_margin_rad`, `swivel_lead_max_rad` | `0.3`, `0.2`, `0.15` | (0, 0.5], [0, 0.5], (0, 0.3] | configure |
+| `swivel_max_rps`, `swivel_margin_rad`, `swivel_lead_max_rad` | `0.3`, `0.2`, `0.15` | (0, 1.5], [0, 0.5], (0, 0.3] | configure |
 | `swivel_stiffness`, `swivel_timeout_s`, `swivel_settle_s` | `25.0` Nm/rad, `0.1` s, `0.5` s | 0 to 50, (0, 0.5], [0, 5] | configure |
 | `setpoint_slew_mps` | `0.05` m/s | 0.001 to 0.30 | live |
 | `setpoint_slew_rps` | `0.5` rad/s | 0.001 to 1.0 | live |

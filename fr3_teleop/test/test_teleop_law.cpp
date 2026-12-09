@@ -1668,7 +1668,7 @@ Command flick(Session &s, Feed &f, double dir)
     return c;
 }
 
-TEST(Speed, StartsAtStartsSpeedAndStepsOncePerFlick)
+TEST(Speed, StartsAtStartsSpeedAndStepsOneLevelPerFlick)
 {
     using E = Command::Event;
     Feed f;
@@ -1679,61 +1679,76 @@ TEST(Speed, StartsAtStartsSpeedAndStepsOncePerFlick)
     Command c = tick(s, f);
     EXPECT_EQ(c.event, E::kSpeedChanged);
     ASSERT_TRUE(c.speed_mps.has_value());
-    EXPECT_NEAR(*c.speed_mps, 0.075, 1e-12);
-    for (double v : {0.9, 0.95, 0.5, 0.31}) {  // held, or not back inside the release band
+    EXPECT_NEAR(*c.speed_mps, 0.05, 1e-12);
+    for (double v : {0.9, 0.95, 0.5, 0.31}) {  // held briefly, or not back inside the release band
         f.stick = v;
         c = tick(s, f);
         EXPECT_FALSE(c.speed_mps.has_value()) << v;
     }
     f.stick = 0.0;
     tick(s, f);
-    EXPECT_NEAR(*flick(s, f, +1).speed_mps, 0.05, 1e-12);
-    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.075, 1e-12);  // up is faster
-    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.10, 1e-12);   // back on START's, exactly
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.10, 1e-12);  // up is faster
+    EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.15, 1e-12);
 }
 
-TEST(Speed, StopsAtTheCeilingAndTheFloorWithALimitEvent)
+TEST(Speed, FiveLevelsStoppingAtTheCeilingAndTheFloorWithALimitEvent)
 {
     using E = Command::Event;
     Feed f;
     Session s = start(f);
     calibrate(s, f, 0.0);
-    for (int i = 1; i <= 8; ++i) {  // 0.10 to the 0.30 ceiling, 0.025 at a time
-        EXPECT_NEAR(*flick(s, f, -1).speed_mps, 0.10 + 0.025 * i, 1e-12) << i;
+    for (double want : {0.15, 0.20, 0.30}) {
+        EXPECT_NEAR(*flick(s, f, -1).speed_mps, want, 1e-12);
     }
     Command c = flick(s, f, -1);
     EXPECT_EQ(c.event, E::kSpeedLimit);
     EXPECT_FALSE(c.speed_mps.has_value());
     EXPECT_NEAR(s.speed_mps(), 0.30, 1e-12);
-    for (int i = 0; i < 11; ++i) {
-        EXPECT_EQ(flick(s, f, +1).event, E::kSpeedChanged) << i;
-    }
-    EXPECT_NEAR(s.speed_mps(), 0.025, 1e-12);
-    c = flick(s, f, +1);
-    EXPECT_EQ(c.event, E::kSpeedLimit);
-    EXPECT_NEAR(s.speed_mps(), 0.025, 1e-12);
-}
-
-TEST(Speed, AStepThatDoesNotFitStopsAtTheEndsNotPastThem)
-{
-    Config cfg;  // START 0.10, ceiling 0.15, with steps that do not fit
-    cfg.speed_max_mps = 0.15;
-    cfg.speed_min_mps = 0.03;
-    cfg.speed_step_mps = 0.02;
-    Feed f;
-    Session s = start(f, cfg);
-    calibrate(s, f, 0.0);
-    for (double want : {0.12, 0.14, 0.15}) {
-        EXPECT_NEAR(*flick(s, f, -1).speed_mps, want, 1e-12);
-    }
-    EXPECT_EQ(flick(s, f, -1).event, Command::Event::kSpeedLimit);
-    // Down from the ceiling lands back on START's grid, not 0.02 below 0.15.
-    for (double want : {0.14, 0.12, 0.10, 0.08, 0.06, 0.04}) {
+    for (double want : {0.20, 0.15, 0.10, 0.05}) {
         EXPECT_NEAR(*flick(s, f, +1).speed_mps, want, 1e-12);
     }
-    // 0.04 - 0.02 is under 0.03: the floor is the last whole step above it.
-    EXPECT_EQ(flick(s, f, +1).event, Command::Event::kSpeedLimit);
-    EXPECT_GE(s.speed_mps(), cfg.speed_min_mps);
+    c = flick(s, f, +1);
+    EXPECT_EQ(c.event, E::kSpeedLimit);
+    EXPECT_NEAR(s.speed_mps(), 0.05, 1e-12);
+}
+
+TEST(Speed, HeldTheStickStepsAgainEveryRepeatAndSaysTheEndOnce)
+{
+    using E = Command::Event;
+    Feed f;
+    Session s = start(f);  // 0.10, a 0.4 s repeat at 0.01 s ticks
+    calibrate(s, f, 0.0);
+    f.stick = -0.9;  // up, and held
+    std::vector<std::pair<int, double>> steps;
+    int limits = 0;
+    for (int i = 0; i < 200; ++i) {  // 2 s
+        const Command c = tick(s, f);
+        if (c.speed_mps) {
+            steps.emplace_back(i, *c.speed_mps);
+        }
+        limits += c.event == E::kSpeedLimit;
+    }
+    ASSERT_EQ(steps.size(), 3u);  // 0.15 at once, then 0.20 and 0.30 a repeat apart
+    EXPECT_EQ(steps[0].first, 0);
+    EXPECT_EQ(steps[1].first, 40);
+    EXPECT_EQ(steps[2].first, 80);
+    EXPECT_NEAR(steps[2].second, 0.30, 1e-12);
+    EXPECT_EQ(limits, 0);  // held at the top: no buzz every repeat
+    f.stick = 0.0;
+    tick(s, f);
+    EXPECT_EQ(flick(s, f, -1).event, E::kSpeedLimit);  // a fresh push at the top says so
+}
+
+TEST(Speed, StartsOnTheLevelNearestStartsSpeed)
+{
+    Config cfg;
+    cfg.speed_start_mps = 0.12;
+    Feed f;
+    Session s = start(f, cfg);
+    EXPECT_DOUBLE_EQ(s.speed_mps(), 0.10);
+    cfg.speed_levels_mps = {0.02, 0.04};
+    Session s2 = start(f, cfg);
+    EXPECT_DOUBLE_EQ(s2.speed_mps(), 0.04);
 }
 
 TEST(Speed, NothingWhileCalibratingNorFromAStickHeldThroughAFault)
@@ -2031,6 +2046,54 @@ TEST(Nudge, UpAndDownTravelAlongTheToolsZNotTheBases)
     const tf2::Vector3 tool_z = tf2::quatRotate(tilted, tf2::Vector3(0, 0, 1));
     expect_near(moved, tool_z * -0.010, 1e-9);
     EXPECT_GT(std::abs(moved.y()), 0.004);  // not straight up
+}
+
+TEST(Nudge, WithTheLeftGripHeldUpAndDownTravelAlongTheBasesZ)
+{
+    // The same tilted tool: with the left grip held, up on the stick is
+    // straight up in the base, not along the tool.
+    const tf2::Quaternion tilted =
+        tf2::Quaternion(tf2::Vector3(1.0, 0.0, 0.0), 30 * kDeg) * kArm.getRotation();
+    const tf2::Transform arm(tilted, kArm.getOrigin());
+    Feed f;
+    Session s(Config{}, arm, f.session, f.resets);
+    calibrate(s, f, 0.0, arm);
+    f.left_grip = 1.0;
+    f.left_y = -1.0;  // pushed away: up
+    Command c;
+    for (int i = 0; i < 50; ++i) {  // 0.5 s at 0.02 m/s
+        c = tick(s, f, arm);
+        ASSERT_EQ(c.act, Command::Act::kPublish) << i;
+        EXPECT_DOUBLE_EQ(c.gripper_jog, 0.0) << i;
+    }
+    expect_near(c.eq.getOrigin() - arm.getOrigin(), tf2::Vector3(0.0, 0.0, 0.010), 1e-9);
+    expect_near(tf2::quatRotate(c.eq.getRotation(), tf2::Vector3(0, 0, 1)),
+                tf2::quatRotate(tilted, tf2::Vector3(0, 0, 1)), 1e-9);  // not turned
+    f.left_y = 0.0;
+    for (int i = 0; i < 100; ++i) {
+        tick(s, f, tf2::Transform(tilted, c.eq.getOrigin()));  // the arm got there
+    }
+    f.left_y = 1.0;  // pulled back: down
+    for (int i = 0; i < 50; ++i) {
+        c = tick(s, f, tf2::Transform(tilted, c.eq.getOrigin()));
+    }
+    EXPECT_NEAR(c.eq.getOrigin().z() - arm.getOrigin().z(), 0.0, 1e-6);
+    EXPECT_NEAR(c.eq.getOrigin().y() - arm.getOrigin().y(), 0.0, 1e-9);
+}
+
+TEST(Nudge, WhileDrivingTheGripHeldNudgeMovesTheAnchorUpTheBasesZ)
+{
+    Feed f;
+    Session s = start(f);
+    engaged(s, f);
+    f.left_grip = 1.0;
+    f.left_y = -1.0;
+    Command c;
+    for (int i = 0; i < 50; ++i) {
+        c = tick(s, f);
+    }
+    EXPECT_NEAR(c.eq.getOrigin().z() - kArm.getOrigin().z(), 0.010, 1e-6);
+    EXPECT_NEAR(c.eq.getOrigin().x() - kArm.getOrigin().x(), 0.0, 1e-9);
 }
 
 TEST(Nudge, TheTwistTurnsTheToolAboutItsOwnZ)

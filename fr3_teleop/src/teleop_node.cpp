@@ -144,11 +144,11 @@ struct Params
     // The trigger and the Franka Hand (M6).
     double trigger_engage{0.7};
     double trigger_release{0.3};
-    // The right stick steps the top speed from slew_mps (START's), between
-    // speed_min_mps and speed_max_mps; B drops the scale to fine_scale.
-    double speed_min_mps{0.025};
-    double speed_max_mps{0.30};
-    double speed_step_mps{0.025};
+    // The right stick steps the top speed through speed_levels_mps from
+    // slew_mps (START's, one of them), again every speed_repeat_s while held;
+    // B drops the scale to fine_scale.
+    std::vector<double> speed_levels_mps;
+    double speed_repeat_s{0.4};
     double stick_engage{0.7};
     double stick_release{0.3};
     double fine_scale{0.125};
@@ -588,8 +588,8 @@ private:
         get("teleop_friction_nm", p.friction_nm);
         get("teleop_trigger_engage", p.trigger_engage);
         get("teleop_trigger_release", p.trigger_release);
-        get("teleop_speed_min_mps", p.speed_min_mps);
-        get("teleop_speed_max_mps", p.speed_max_mps);
+        get("teleop_speed_levels_mps", p.speed_levels_mps);
+        get("teleop_speed_repeat_s", p.speed_repeat_s);
         get("teleop_fine_scale", p.fine_scale);
         get("teleop_swivel_topic", p.swivel_topic);
         get("teleop_swivel_max_rps", p.swivel_max_rps);
@@ -598,7 +598,6 @@ private:
         get("teleop_stick_deadband", p.stick_deadband);
         get("teleop_a_hold_s", p.a_hold_s);
         get("teleop_pivot_m", p.pivot_m);
-        get("teleop_speed_step_mps", p.speed_step_mps);
         get("teleop_stick_engage", p.stick_engage);
         get("teleop_stick_release", p.stick_release);
         get("teleop_grasp_action", p.grasp_action);
@@ -631,9 +630,7 @@ private:
             {"teleop_buzz_stop_nm", p.buzz_stop_nm},
             {"teleop_setpoint_slew_mps", p.slew_mps},
             {"teleop_setpoint_slew_rps", p.slew_rps},
-            {"teleop_speed_min_mps", p.speed_min_mps},
-            {"teleop_speed_max_mps", p.speed_max_mps},
-            {"teleop_speed_step_mps", p.speed_step_mps},
+            {"teleop_speed_repeat_s", p.speed_repeat_s},
             {"teleop_damping_ratio_max", p.damping_ratio_max},
             {"teleop_calib_min_m", p.calib_min_m},
             {"teleop_friction_n", p.friction_n},
@@ -715,20 +712,26 @@ private:
                 "teleop_trigger_release and teleop_trigger_engage must satisfy 0 < release < "
                 "engage < 1");
         }
-        // START's speed lies in the stick's range, and the range in what the
-        // controller accepts.
-        if (!(p.speed_min_mps <= p.slew_mps && p.slew_mps <= p.speed_max_mps &&
-              p.speed_max_mps <= 0.30)) {
+        // The stick's levels rise, START's speed is one of them, and the
+        // fastest is within what the controller accepts.
+        const auto &lv = p.speed_levels_mps;
+        bool rising = lv.size() >= 2 && std::isfinite(lv.front()) && lv.front() > 0.0;
+        for (std::size_t i = 1; rising && i < lv.size(); ++i) {
+            rising = std::isfinite(lv[i]) && lv[i] > lv[i - 1];
+        }
+        if (!rising || lv.back() > 0.30 || std::none_of(lv.begin(), lv.end(), [&p](double v) {
+                return std::abs(v - p.slew_mps) < 1e-9;
+            })) {
             throw std::runtime_error(
-                "need teleop_speed_min_mps <= teleop_setpoint_slew_mps <= "
-                "teleop_speed_max_mps <= 0.30 (the controller's slew cap)");
+                "teleop_speed_levels_mps must be at least two rising speeds above 0, at most "
+                "0.30 (the controller's slew cap), one of them teleop_setpoint_slew_mps");
         }
         if (!(p.slew_rps <= kControllerSlewRpsMax)) {
             throw std::runtime_error("teleop_setpoint_slew_rps must be at most 1.0 rad/s");
         }
-        // The controller caps the swivel at its own swivel_max_rps (<= 0.5).
-        if (!(p.swivel_max_rps > 0.0 && p.swivel_max_rps <= 0.5)) {
-            throw std::runtime_error("teleop_swivel_max_rps must be in (0, 0.5] rad/s");
+        // The controller caps the swivel at its own swivel_max_rps (<= 1.5).
+        if (!(p.swivel_max_rps > 0.0 && p.swivel_max_rps <= 1.5)) {
+            throw std::runtime_error("teleop_swivel_max_rps must be in (0, 1.5] rad/s");
         }
         if (!(p.stick_deadband >= 0.0 && p.stick_deadband < 1.0)) {
             throw std::runtime_error("teleop_stick_deadband must be in [0, 1)");
@@ -1161,8 +1164,8 @@ private:
         cfg.trigger_engage = params_.trigger_engage;
         cfg.trigger_release = params_.trigger_release;
         cfg.speed_start_mps = params_.slew_mps;  // every session starts at START's slew
-        cfg.speed_min_mps = params_.speed_min_mps;
-        cfg.speed_max_mps = params_.speed_max_mps;
+        cfg.speed_levels_mps = params_.speed_levels_mps;
+        cfg.speed_repeat_s = params_.speed_repeat_s;
         cfg.fine_scale = params_.fine_scale;
         cfg.swivel_max_rps = params_.swivel_max_rps;
         cfg.nudge_max_mps = params_.nudge_max_mps;
@@ -1171,7 +1174,6 @@ private:
         cfg.tick_s = params_.period_s;
         cfg.a_hold_s = params_.a_hold_s;
         cfg.pivot_m = pivot_m_.load();
-        cfg.speed_step_mps = params_.speed_step_mps;
         cfg.stick_engage = params_.stick_engage;
         cfg.stick_release = params_.stick_release;
         // The first trigger press asks for the other state. A Hand whose
@@ -1405,9 +1407,9 @@ private:
             char why[64];
             const double v = session_->speed_mps();
             std::snprintf(why, sizeof(why), "%s%.2f m/s",
-                          c.event == Command::Event::kSpeedChanged ? "speed "
-                          : v >= params_.speed_max_mps - 1e-9      ? "fastest: "
-                                                                   : "slowest: ",
+                          c.event == Command::Event::kSpeedChanged      ? "speed "
+                          : v >= params_.speed_levels_mps.back() - 1e-9 ? "fastest: "
+                                                                        : "slowest: ",
                           v);
             send_feedback(feedback_code(c.event), why);
         } else if (c.event != Command::Event::kNone) {
@@ -1938,8 +1940,8 @@ private:
         add("scale", num(params_.scale, 2));
         add("slew_mps", num(params_.slew_mps, 3));
         add("speed_mps", std::isfinite(speed_mps_) ? num(speed_mps_, 3) : "-");
-        add("speed_min_mps", num(params_.speed_min_mps, 3));
-        add("speed_max_mps", num(params_.speed_max_mps, 3));
+        add("speed_min_mps", num(params_.speed_levels_mps.front(), 3));
+        add("speed_max_mps", num(params_.speed_levels_mps.back(), 3));
         add("fine", fine_);
         add("swivel_rps", num(swivel_rps_, 2));
         add("position", position_);

@@ -155,7 +155,7 @@ the handler also takes the extra argument that versions before 10.1 pass.
   `teleop_scale`, re-anchoring the same way.
 - **The elbow on the right stick's x.** Past `teleop_stick_deadband` (0.2),
   and only while the push is mostly sideways (the y axis is the speed's), it
-  is a swivel rate up to `teleop_swivel_max_rps` (0.45 rad/s, right positive),
+  is a swivel rate up to `teleop_swivel_max_rps` (1.35 rad/s, right positive),
   sent to the controller's `~/swivel_rate` every tick, zero included: the
   elbow swings round the shoulder-to-wrist line with the tool held
   ([docs/controller.md](../docs/controller.md)).
@@ -164,7 +164,8 @@ the handler also takes the extra argument that versions before 10.1 pass.
   backs it away from the fingertips), x a twist about that z (up to
   `teleop_twist_max_rps`, 0.3 rad/s), through every limit and the joint-limit
   veto; with the right grip held it adds to the hand's motion. With the
-  **left grip** held, x jogs the Franka Hand instead: one short move at a
+  **left grip** held, y moves along the base's z instead (up is up, whatever
+  the tool's tilt), and x jogs the Franka Hand: one short move at a
   time from where the fingers are (right opens), up to
   `teleop_gripper_jog_step_m` (10 mm) in proportion to the push, the next
   when the last has finished. Nothing queues: at rest only the step in
@@ -183,10 +184,11 @@ the handler also takes the extra argument that versions before 10.1 pass.
   lost right controller holds the arm but leaves the left stick and the elbow
   working.
 - **Speed on the right stick.** Each flick up or down steps the controller's
-  slew by `teleop_speed_step_mps` (0.025), counted from START's
-  `teleop_setpoint_slew_mps` (0.10), between `teleop_speed_min_mps` (0.025)
-  and `teleop_speed_max_mps` (0.30, the controller's cap); rotation follows in
-  proportion up to the controller's 1.0 rad/s. Every
+  slew one level of `teleop_speed_levels_mps` (0.05, 0.10, 0.15, 0.20, 0.30;
+  at most 0.30, the controller's cap), from START's `teleop_setpoint_slew_mps`
+  (0.10, one of them). Held, the stick steps again every
+  `teleop_speed_repeat_s` (0.4 s); at an end it buzzes once per push, not per
+  repeat. Rotation follows in proportion up to the controller's 1.0 rad/s. Every
   START begins at 0.10 and in normal mode. The node sets the slew without
   waiting, and STOP waits for a change in flight before it restores the gains.
 - **Holds by itself** on stale, late, resent or hidden input, a tracking

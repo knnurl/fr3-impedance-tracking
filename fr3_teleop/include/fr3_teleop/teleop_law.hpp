@@ -27,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
@@ -111,14 +112,14 @@ struct Config
     // The trigger drives the gripper, with hysteresis like the grip.
     double trigger_engage{0.7};
     double trigger_release{0.3};
-    // The right stick steps the arm's top speed (the controller's slew), one
-    // step per flick: up faster, down slower. Steps count from START's speed,
-    // and the last one each way stops at the floor or the ceiling.
-    // Hysteresis as the trigger.
+    // The right stick steps the arm's top speed (the controller's slew)
+    // through speed_levels_mps, one level per flick: up faster, down slower.
+    // Held, it steps again every speed_repeat_s. Every session starts on the
+    // level nearest speed_start_mps; the ends stop there. Hysteresis as the
+    // trigger.
     double speed_start_mps{0.10};
-    double speed_min_mps{0.025};
-    double speed_max_mps{0.30};
-    double speed_step_mps{0.025};
+    std::vector<double> speed_levels_mps{0.05, 0.10, 0.15, 0.20, 0.30};
+    double speed_repeat_s{0.4};
     double stick_engage{0.7};
     double stick_release{0.3};
     // B toggles fine mode: the hand-to-arm scale drops to fine_scale.
@@ -128,7 +129,8 @@ struct Config
     // (right is +; only while |x| > |y|, the speed's axis); the left stick
     // moves the tool along its own z (y; up is back from the fingertips, so up
     // with the tool pointing down) and twists it about that z (x), in READY
-    // and ENGAGED, grip held or not.
+    // and ENGAGED, grip held or not. With the left grip held, y moves along
+    // the base's z instead (up is up) and x jogs the Hand.
     double swivel_max_rps{0.3};
     double nudge_max_mps{0.02};
     double twist_max_rps{0.3};
@@ -597,14 +599,13 @@ public:
           hand_closed_(hand_closed)
     {
         pivot_m_ = pending_pivot_m_ = cfg_.pivot_m;
-        // Steps from START's speed: whole ones down to the floor, and up to
-        // the ceiling with the last one cut at it.
-        if (cfg_.speed_step_mps > 0.0 && cfg_.speed_min_mps <= cfg_.speed_start_mps &&
-            cfg_.speed_start_mps <= cfg_.speed_max_mps) {
-            speed_down_ = static_cast<int>(std::floor(
-                (cfg_.speed_start_mps - cfg_.speed_min_mps) / cfg_.speed_step_mps + 1e-9));
-            speed_up_ = static_cast<int>(std::ceil(
-                (cfg_.speed_max_mps - cfg_.speed_start_mps) / cfg_.speed_step_mps - 1e-9));
+        // START's level: the one nearest START's speed.
+        const auto &lv = cfg_.speed_levels_mps;
+        for (std::size_t i = 1; i < lv.size(); ++i) {
+            if (std::abs(lv[i] - cfg_.speed_start_mps) <
+                std::abs(lv[speed_level_] - cfg_.speed_start_mps)) {
+                speed_level_ = static_cast<int>(i);
+            }
         }
     }
 
@@ -631,8 +632,8 @@ public:
     // The top speed the stick has chosen: the controller's slew.
     double speed_mps() const
     {
-        return std::clamp(cfg_.speed_start_mps + speed_level_ * cfg_.speed_step_mps,
-                          cfg_.speed_min_mps, cfg_.speed_max_mps);
+        return cfg_.speed_levels_mps.empty() ? cfg_.speed_start_mps
+                                             : cfg_.speed_levels_mps[speed_level_];
     }
     bool fine() const { return fine_; }
     bool position_locked() const { return pos_locked_; }
@@ -780,8 +781,9 @@ private:
         }
         const bool a_long = a_ticks_ * cfg_.tick_s >= cfg_.a_hold_s;
         // The stick: past stick_engage up (WebXR's -y) or down is a flick,
-        // and the next one counts once it is back inside stick_release.
-        // Only while the push is mostly up or down: sideways is the elbow's.
+        // and the next one counts once it is back inside stick_release; held
+        // there, it steps again every speed_repeat_s. Only while the push is
+        // mostly up or down: sideways is the elbow's.
         const bool y_axis = std::abs(in.stick_y) > std::abs(in.stick_x);
         int stick = stick_dir_;
         if (y_axis && in.stick_y <= -cfg_.stick_engage) {
@@ -791,10 +793,23 @@ private:
         } else if (std::abs(in.stick_y) <= cfg_.stick_release) {
             stick = 0;
         }
-        const int flick = stick_dir_ == 0 ? stick : 0;
+        int flick = stick_dir_ == 0 ? stick : 0;
+        bool repeat = false;
+        if (stick != 0 && stick == stick_dir_) {
+            ++stick_ticks_;
+            const int every =
+                std::max(1, static_cast<int>(std::lround(cfg_.speed_repeat_s / cfg_.tick_s)));
+            if (stick_ticks_ % every == 0) {
+                flick = stick;
+                repeat = true;
+            }
+        } else {
+            stick_ticks_ = 0;
+        }
         stick_dir_ = stick;
         if (stick == 0) {
             stick_release_required_ = false;
+            stick_counted_ = false;
         }
         const bool b_press = in.button_b && !b_down_;
         b_down_ = in.button_b;
@@ -836,14 +851,19 @@ private:
         }
         Command::Event speed_event = Command::Event::kNone;
         std::optional<double> speed;
-        if (flick != 0 && !stick_release_required_) {
-            const int level = std::clamp(speed_level_ + flick, -speed_down_, speed_up_);
+        // A repeat only continues a push whose first flick counted (not one
+        // held through calibration).
+        if (flick != 0 && !stick_release_required_ && !cfg_.speed_levels_mps.empty() &&
+            (!repeat || stick_counted_)) {
+            stick_counted_ = true;
+            const int top = static_cast<int>(cfg_.speed_levels_mps.size()) - 1;
+            const int level = std::clamp(speed_level_ + flick, 0, top);
             if (level != speed_level_) {
                 speed_level_ = level;
                 speed = speed_mps();
                 speed_event = Command::Event::kSpeedChanged;
-            } else {
-                speed_event = Command::Event::kSpeedLimit;  // already at that end
+            } else if (!repeat) {
+                speed_event = Command::Event::kSpeedLimit;  // already at that end; once per push
             }
         }
         Command::Event fine_event = Command::Event::kNone;
@@ -858,7 +878,7 @@ private:
         // to the hand's motion; in READY it moves the held pose itself.
         const Nudge n = nudge(in);
         if (mode_ == Mode::kEngaged && n.active()) {
-            anchor_.setOrigin(anchor_.getOrigin() + back_along_tool(n.dz));
+            anchor_.setOrigin(anchor_.getOrigin() + nudge_travel(n));
             anchor_.setRotation(
                 (anchor_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
                     .normalized());
@@ -924,14 +944,16 @@ private:
         double dz{0.0};      // m this tick, back along the tool's z
         double dtheta{0.0};  // rad this tick, about the tool's own z
         double jog{0.0};     // the Hand's rate, -1 close to +1 open (the left grip held)
+        bool base{false};    // dz is up along the base's z, not along the tool's (grip held)
         bool active() const { return dz != 0.0 || dtheta != 0.0; }
     };
 
     // The left stick this tick: travel along the tool's z from y (up is
     // WebXR's -y), twist from x, each past the deadband. With the left grip
-    // held, x jogs the Hand instead (right opens), while the push is mostly
-    // sideways. Nothing after a frame fault until the stick has been back at
-    // rest; nothing outside READY and ENGAGED.
+    // held, y travels along the base's z (up is up) and x jogs the Hand
+    // instead of twisting (right opens), while the push is mostly sideways.
+    // Nothing after a frame fault until the stick has been back at rest;
+    // nothing outside READY and ENGAGED.
     Nudge nudge(const Input &in)
     {
         const double squeeze =
@@ -955,6 +977,7 @@ private:
         Nudge n{-uy * cfg_.nudge_max_mps * cfg_.tick_s, ux * cfg_.twist_max_rps * cfg_.tick_s};
         if (left_squeezed_) {
             n.dtheta = 0.0;
+            n.base = true;
             if (std::abs(x) > std::abs(y) && ux != 0.0) {
                 n.jog = ux;
                 hand_closed_ = false;  // jogged: the trigger's next press grasps
@@ -968,6 +991,12 @@ private:
     tf2::Vector3 back_along_tool(double d) const
     {
         return tf2::quatRotate(last_.getRotation(), tf2::Vector3(0.0, 0.0, -d));
+    }
+
+    // A nudge's travel in the base frame: along the tool's z, or the base's.
+    tf2::Vector3 nudge_travel(const Nudge &n) const
+    {
+        return n.base ? tf2::Vector3(0.0, 0.0, n.dz) : back_along_tool(n.dz);
     }
 
     // The target with every limit applied: the tilt-and-twist box around
@@ -1049,7 +1078,7 @@ private:
         }
         nudged_ = true;
         twisted_ = twisted_ || n.dtheta != 0.0;
-        const tf2::Vector3 want = last_.getOrigin() + back_along_tool(n.dz);
+        const tf2::Vector3 want = last_.getOrigin() + nudge_travel(n);
         const tf2::Quaternion want_q =
             (last_.getRotation() * tf2::Quaternion(tf2::Vector3(0.0, 0.0, 1.0), n.dtheta))
                 .normalized();
@@ -1415,10 +1444,10 @@ private:
     bool hand_closed_;
     // The speed: steps available each way from START's, the one in force
     // (0 = START's), and the stick's last direction (+1 up, -1 down, 0 at rest).
-    int speed_down_{0};
-    int speed_up_{0};
     int speed_level_{0};
     int stick_dir_{0};
+    int stick_ticks_{0};         // ticks the stick has been held past engage the same way
+    bool stick_counted_{false};  // this push's first flick changed (or hit) the speed
     bool stick_release_required_{false};
     // Fine mode (B): the fine scale in force, and B's edge state.
     bool fine_{false};

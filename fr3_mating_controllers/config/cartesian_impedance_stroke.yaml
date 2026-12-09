@@ -53,7 +53,7 @@ cartesian_impedance_stroke_controller:
     # fresh within swivel_timeout_s) moves the posture along the arm's
     # self-motion, so the elbow swings and the tool stays. teleop_node sends it
     # from the left stick.
-    swivel_max_rps: 0.45                # rad/s, (0, 0.5]
+    swivel_max_rps: 1.35                # rad/s, (0, 1.5]; 3x the first 0.45 on request (2026-12-09)
     swivel_margin_rad: 0.2              # no posture joint closer than this to a limit, [0, 0.5]
     swivel_lead_max_rad: 0.15           # the posture at most this far from the arm's joints, (0, 0.3]
     swivel_stiffness: 25.0              # Nm/rad while swivelling and swivel_settle_s after; within nullspace_stiffness's 0-50

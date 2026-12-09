@@ -128,15 +128,14 @@
     teleop_profile_timeout_s: 2.0       # s per parameter or controller-manager call
     teleop_setpoint_slew_mps: 0.10      # m/s; the arm's top speed in TELEOP. Distance / slew dominates big moves
     teleop_setpoint_slew_rps: 0.5       # rad/s
-    teleop_speed_min_mps: 0.025         # m/s; the right stick steps the top speed between this and
-    teleop_speed_max_mps: 0.30          # m/s this, from teleop_setpoint_slew_mps (every START begins there); at most 0.30, the controller's cap
-    teleop_speed_step_mps: 0.025        # m/s per flick of the stick, counted from START's; rotation follows in proportion
+    teleop_speed_levels_mps: [0.05, 0.10, 0.15, 0.20, 0.30]   # m/s; the right stick steps through these, one per flick, from teleop_setpoint_slew_mps (one of them; every START begins there); rising, at most 0.30, the controller's cap; rotation follows in proportion
+    teleop_speed_repeat_s: 0.4          # s; the stick held up or down steps again this often
     teleop_stick_engage: 0.7            # stick past this, up or down, is a flick
     teleop_stick_release: 0.3           # and back inside this before the next one
     teleop_fine_scale: 0.125            # B toggles fine mode: robot metres per hand metre (a quarter of teleop_scale), at most teleop_scale
     teleop_swivel_topic: /cartesian_impedance_stroke_controller/swivel_rate   # the left stick swings the elbow, tool held
-    teleop_swivel_max_rps: 0.45         # rad/s at full right-stick x; the controller caps it again (swivel_max_rps)
-    teleop_nudge_max_mps: 0.02          # m/s at full left-stick y: the tool's height, grip held or not; at most 0.05
+    teleop_swivel_max_rps: 1.35         # rad/s at full right-stick x (3x the first 0.45, on request); the controller caps it again (swivel_max_rps, <= 1.5)
+    teleop_nudge_max_mps: 0.02          # m/s at full left-stick y: along the tool's z, or the base's with the left grip held; at most 0.05
     teleop_twist_max_rps: 0.3           # rad/s at full left-stick x: the tool turns about its own z; at most 0.5
     teleop_stick_deadband: 0.2          # a stick axis inside this does nothing (elbow, nudge, twist)
     teleop_a_hold_s: 0.4                # A released sooner: a click (the rotation lock); held longer: translation locked

@@ -382,7 +382,7 @@ inline Eigen::Matrix<double, 7, 1> swivel_posture(const Eigen::Matrix<double, 7,
 
 struct SwivelLimits
 {
-    static constexpr double maxRpsMax = 0.5;
+    static constexpr double maxRpsMax = 1.5;
     static constexpr double marginMax = 0.5;
     static constexpr double leadMax = 0.3;
     static constexpr double timeoutMax = 0.5;
@@ -394,7 +394,7 @@ inline std::string validate_swivel(const Swivel &sw, double stiffness, double ti
                                    double settle_s)
 {
     if (!(sw.max_rps > 0.0 && sw.max_rps <= SwivelLimits::maxRpsMax)) {
-        return "swivel_max_rps must be in (0, 0.5] rad/s";
+        return "swivel_max_rps must be in (0, 1.5] rad/s";
     }
     if (!(sw.margin_rad >= 0.0 && sw.margin_rad <= SwivelLimits::marginMax)) {
         return "swivel_margin_rad must be in [0, 0.5]";
