@@ -80,7 +80,8 @@ limits before anything moves. A contact force change holds the descent.
 | `logic.py` | Pure decisions: what is enabled and why not, the banner, the next step, the chips, slider and preset maps |
 | `actions.py` | The commands, the stops, the recorder (REC) |
 | `view.py`, `palette.py`, `choices.py` | The Qt window; colour tokens and text sizes; selector values |
-| `teleop_view.py` | The TELEOP window: the session's data, its START / STOP and the TELEOP settings |
+| `teleop_view.py` | The TELEOP window: the session's data, its START / STOP, the TELEOP settings and the camera side bar |
+| `mjpeg_client.py` | Reads a camera's MJPEG stream (loopback HTTP, never DDS) for the camera side bar |
 | `persist.py` | The settings (drawer and TELEOP window), saved and restored |
 | `state_relay.py` | The C++ `topic_tools throttle` child that relays the 1 kHz robot state at 50 Hz |
 | `grip_node.py`, `grip_logic.py` | GRIP and PLACE |

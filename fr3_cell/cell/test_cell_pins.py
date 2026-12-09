@@ -389,10 +389,16 @@ def test_ros_side_never_touches_qt():
 
 
 def test_window_and_decisions_never_touch_ros():
-    for name in ('view.py', 'teleop_view.py', 'logic.py', 'palette.py', 'choices.py', 'visual.py',
+    for name in ('view.py', 'teleop_view.py', 'mjpeg_client.py', 'logic.py', 'palette.py',
+                 'choices.py', 'visual.py',
                  'actions.py', 'core.py', 'persist.py'):
         # module level only: core.shutdown_ros imports rclpy when it runs
         assert not _imports(name, top_level=True) & {'rclpy', 'ros_node'}, name
+
+
+def test_the_teleop_cameras_are_the_viewers_streams():
+    shipped = [e.split('|') for e in _shipped()['view_cameras']]
+    assert [(n, u) for n, _l, u in C.TELEOP_CAMERAS] == [(n, u) for n, _l, u in shipped]
 
 
 def test_track_lead_cap_setting_is_the_nodes():

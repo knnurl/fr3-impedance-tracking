@@ -27,18 +27,23 @@ panel's TELEOP WINDOW button; closing it only hides it.
 """
 
 import collections
+import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout, QSlider, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QCheckBox, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                               QSlider, QVBoxLayout, QWidget)
 
 import choices as C
 import logic
-from palette import MONO_FONT, QSS, S, T
+from mjpeg_client import MjpegReader
+from palette import MONO_FONT, QSS, L, M, T
 from view import PLOT_WINDOW_S, ActionButton, RollingPlot, Section, lab, restyle, set_text
 
 FORCE_FULL_N = 40.0          # the bar's right end: past the controller's 30 N cap
+CAM_W, CAM_H = 400, 300      # each camera view in the side bar (4:3, the D405's shape)
+CAM_SIDE_W = CAM_W + 24      # the side bar, its margins included
+CAM_FPS_WINDOW_S = 2.0
 # The data tiles, in reading order: key -> (caption, unit).
 TILES = {'speed': ('speed', 'm/s'), 'lead': ('lead', 'mm'), 'wrist': ('wrist lead', 'deg'),
          'hand': ('hand', 'mm'), 'force': ('force', 'N'), 'link': ('link', 'Hz · ms'),
@@ -47,35 +52,63 @@ TILES = {'speed': ('speed', 'm/s'), 'lead': ('lead', 'mm'), 'wrist': ('wrist lea
 
 class TeleopForceBar(QWidget):
     """The tared contact force against the push cap, the force stop and the
-    controller's own cap."""
+    controller's own cap: the number large on the left, a thick bar beside
+    it. Amber from NEAR_FRAC of the nearest limit, with AT CAP at the cap."""
+
+    NEAR_FRAC = 0.8
+    NUM_W = 150              # the number's column
 
     def __init__(self, ctrl_n):
         super().__init__()
         self.ctrl_n = ctrl_n
         self.force, self.cap, self.stop = None, None, None
-        self.setMinimumHeight(36)
+        self.setMinimumHeight(64)
 
     def set(self, force, cap, stop):
         if (force, cap, stop) != (self.force, self.cap, self.stop):
             self.force, self.cap, self.stop = force, cap, stop
             self.update()
 
+    def level(self):
+        """'off' without a reading, 'at' at the cap, 'near' within NEAR_FRAC
+        of the nearest limit, else 'normal'."""
+        if self.force is None:
+            return 'off'
+        limit = self.cap or self.stop or self.ctrl_n
+        if self.cap and self.force >= self.cap - 0.5:
+            return 'at'
+        return 'near' if self.force >= self.NEAR_FRAC * limit else 'normal'
+
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        lv = self.level()
+        tone = QColor(T['amber'] if lv in ('near', 'at') else
+                      T['off_ink'] if lv == 'off' else T['ink'])
+        big = QFont(MONO_FONT)
+        big.setPixelSize(2 * L)
+        big.setBold(True)
+        p.setFont(big)
+        p.setPen(tone)
+        p.drawText(QRectF(0, 0, self.NUM_W - 34, 44), Qt.AlignRight | Qt.AlignVCenter,
+                   '—' if self.force is None else f'{self.force:.1f}')
         f = QFont(MONO_FONT)
-        f.setPixelSize(S)
+        f.setPixelSize(M)
         p.setFont(f)
-        x0, w, y, h = 2, self.width() - 4, 4, 12
+        p.setPen(QColor(T['muted']))
+        p.drawText(QRectF(self.NUM_W - 30, 0, 30, 44), Qt.AlignLeft | Qt.AlignVCenter, 'N')
+        if lv == 'at':
+            p.setPen(tone)
+            p.drawText(QRectF(0, 44, self.NUM_W - 34, 18), Qt.AlignRight, 'AT CAP')
+
+        x0, w, y, h = self.NUM_W, self.width() - self.NUM_W - 4, 10, 24
 
         def px(v):
             return x0 + min(max(v, 0.0) / FORCE_FULL_N, 1.0) * w
 
         p.fillRect(QRectF(x0, y, w, h), QColor(T['sunken']))
         if self.force is not None:
-            limit = self.cap or self.stop or self.ctrl_n
-            p.fillRect(QRectF(x0, y, px(self.force) - x0, h),
-                       QColor(T['amber'] if self.force >= limit else T['ink2']))
+            p.fillRect(QRectF(x0, y, px(self.force) - x0, h), tone)
         marks = [(self.ctrl_n, 'ctrl')]
         if self.cap:
             marks.append((self.cap, 'cap'))
@@ -84,19 +117,28 @@ class TeleopForceBar(QWidget):
         for v, name in marks:
             x = px(v)
             strong = name != 'ctrl'
-            p.setPen(QPen(QColor(T['ink'] if strong else T['muted']), 1.5 if strong else 1))
-            p.drawLine(QPointF(x, y - 2), QPointF(x, y + h + 2))
-            p.setPen(QColor(T['muted']))
-            p.drawText(QRectF(x - 30, y + h + 2, 60, 14), Qt.AlignHCenter, f'{name} {v:.0f}')
+            p.setPen(QPen(QColor(T['ink'] if strong else T['muted']), 2.5 if strong else 1))
+            p.drawLine(QPointF(x, y - 4), QPointF(x, y + h + 4))
+            p.setFont(f)
+            p.setPen(QColor(T['ink'] if strong else T['muted']))
+            p.drawText(QRectF(x - 40, y + h + 5, 80, 18), Qt.AlignHCenter, f'{name} {v:.0f}')
 
 
 class TeleopWindow(QWidget):
+
+    # From the camera readers' threads to the GUI thread (queued).
+    frame_in = Signal(str, QImage)
+    problem_in = Signal(str, str)
 
     def __init__(self, main):
         super().__init__(main, Qt.Window)
         self.m = main
         self.st = main.st
         self.mirrors = []
+        self.readers = {}
+        self.cam_times = {name: collections.deque() for name, _l, _u in C.TELEOP_CAMERAS}
+        self.frame_in.connect(self._on_frame, Qt.QueuedConnection)
+        self.problem_in.connect(self._on_problem, Qt.QueuedConnection)
         self.hist = collections.deque(maxlen=int(PLOT_WINDOW_S * 10) + 10)  # (t, N, mm), 10 Hz
         self.setWindowTitle('FR3 TELEOP  ·  Quest 2' + ('  -  MOCK' if main.mock else ''))
         self.setStyleSheet(QSS)
@@ -118,6 +160,9 @@ class TeleopWindow(QWidget):
         sw.setLayout(side)
         side.setContentsMargins(0, 0, 0, 0)
         body.addWidget(sw)
+        self.cams = self._build_cameras()
+        self.cams.setVisible(False)
+        body.addWidget(self.cams)
         root.addLayout(body, 1)
         self.resize(980, 700)
 
@@ -125,8 +170,19 @@ class TeleopWindow(QWidget):
 
     def _build_head(self):
         sec = Section('TELEOP  ·  QUEST 2')
+        row = QHBoxLayout()
         self.state_lbl = lab('', 'mode')
-        sec.v.addWidget(self.state_lbl)
+        row.addWidget(self.state_lbl, 1)
+        # A setting, so it is kept across launches with the others (persist.py).
+        self.cam_btn = QPushButton('CAMERAS  ▸')
+        self.cam_btn.setProperty('kind', 'quiet')
+        self.cam_btn.setCheckable(True)
+        self.cam_btn.setFocusPolicy(Qt.NoFocus)
+        self.cam_btn.setToolTip('Both camera views (wrist D405, cell ZED 2i) in a side bar, '
+                                'live from their MJPEG streams; kept across launches')
+        self.cam_btn.toggled.connect(self.set_cameras)
+        row.addWidget(self.cam_btn)
+        sec.v.addLayout(row)
         self.prompt_lbl = lab('', 'caption', wrap=True)
         sec.v.addWidget(self.prompt_lbl)
         return sec
@@ -187,6 +243,26 @@ class TeleopWindow(QWidget):
         row.addWidget(self.speed, 1)
         row.addWidget(lab('FAST', 'caption'))
         sec.v.addLayout(row)
+        return sec
+
+    def _build_cameras(self):
+        sec = Section('CAMERAS')
+        sec.setFixedWidth(CAM_SIDE_W)
+        self.cam_lbls, self.cam_views = {}, {}
+        for name, label, _url in C.TELEOP_CAMERAS:
+            head = QHBoxLayout()
+            head.addWidget(lab(label, 'section'))
+            self.cam_lbls[name] = lab('', 'caption')
+            head.addStretch(1)
+            head.addWidget(self.cam_lbls[name])
+            sec.v.addLayout(head)
+            view = QLabel('')
+            view.setFixedSize(CAM_W, CAM_H)
+            view.setAlignment(Qt.AlignCenter)
+            view.setStyleSheet(f'background: {T["sunken"]}; color: {T["muted"]};')
+            sec.v.addWidget(view)
+            self.cam_views[name] = view
+        sec.v.addStretch(1)
         return sec
 
     def _mirror(self, name, text, height):
@@ -258,6 +334,77 @@ class TeleopWindow(QWidget):
         """Closing only hides it: the panel owns the session, not this window."""
         e.ignore()
         self.hide()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._sync_readers()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._sync_readers()
+
+    # ------------------------------------------------------------ cameras
+
+    def set_cameras(self, on):
+        """Extend the window with the camera side bar, or fold it away."""
+        if on == self.cams.isVisible():
+            return
+        if self.cam_btn.isChecked() != on:
+            self.cam_btn.setChecked(on)          # comes back here through toggled
+            return
+        grow = CAM_SIDE_W + 12                    # the side bar and the body's spacing
+        # The width before: showing the bar can widen the window by itself.
+        width = self.width()
+        self.cams.setVisible(on)
+        self.layout().activate()                  # the new minimum width, before resizing
+        self.cam_btn.setText('CAMERAS  ◂' if on else 'CAMERAS  ▸')
+        self.resize(width + (grow if on else -grow), self.height())
+        self._sync_readers()
+
+    def _sync_readers(self):
+        """Read the streams only while the side bar is seen: a stream is
+        encoded only while someone reads it."""
+        want = self.cams.isVisible() and self.isVisible()
+        for name, _label, url in C.TELEOP_CAMERAS:
+            r = self.readers.get(name)
+            if want and (r is None or not r.running()):
+                r = self.readers[name] = MjpegReader(
+                    url, lambda jpeg, n=name: self._decode(n, jpeg),
+                    lambda text, n=name: self.problem_in.emit(n, text))
+                r.start()
+                set_text(self.cam_lbls[name], 'connecting ...')
+            elif not want and r is not None:
+                r.stop()
+                self.readers.pop(name)
+
+    def _decode(self, name, jpeg):
+        """Reader thread: a QImage may be made off the GUI thread."""
+        img = QImage.fromData(jpeg, 'JPG')
+        if img.isNull():
+            self.problem_in.emit(name, 'a frame that is not a JPEG')
+        else:
+            self.frame_in.emit(name, img)
+
+    def _on_frame(self, name, img):
+        if name not in self.readers:
+            return                                # stopped meanwhile
+        now = time.monotonic()
+        times = self.cam_times[name]
+        times.append(now)
+        while times and now - times[0] > CAM_FPS_WINDOW_S:
+            times.popleft()
+        view = self.cam_views[name]
+        view.setPixmap(QPixmap.fromImage(img).scaled(view.size(), Qt.KeepAspectRatio,
+                                                     Qt.SmoothTransformation))
+        set_text(self.cam_lbls[name], f'{len(times) / CAM_FPS_WINDOW_S:.0f} fps')
+
+    def _on_problem(self, name, text):
+        if name not in self.readers:
+            return
+        self.cam_times[name].clear()
+        self.cam_views[name].clear()
+        self.cam_views[name].setText(text)
+        set_text(self.cam_lbls[name], 'no stream')
 
     # ------------------------------------------------------------ render
 

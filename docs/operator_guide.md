@@ -238,7 +238,10 @@ Things to know:
   there too); and SETTINGS, the only place for TELEOP allowed, the A-hold
   pivot, the push cap (always, in fine mode or A held only, or off; 5 to
   30 N) and the force stop (off by default; 10 to 38 N), saved like the
-  drawer. Closing it only hides it. In TELEOP
+  drawer. The contact force is shown large, amber from 80 % of the cap and
+  AT CAP at it. **CAMERAS ▸** extends the window with both camera views
+  (wrist D405 and cell ZED 2i, from the same streams as the cell viewer);
+  **CAMERAS ◂** folds them away, and the choice is kept. Closing it only hides it. In TELEOP
   the panel's marker section shows the speed with a
   slider, the Hand, the wrist and the link instead, headed FINE while fine
   mode is on and ROTATE ONLY (with the pivot) while A is held. The controller vibrates at each step. While TELEOP runs, the gains, the speed

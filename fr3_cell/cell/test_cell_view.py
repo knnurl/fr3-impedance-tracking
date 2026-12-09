@@ -359,3 +359,92 @@ def test_the_teleop_window_shows_nothing_without_a_session(make):
     w.render()
     assert all(v.text() == '—' for k, v in tw.tiles.items() if k != 'joints')
     assert tw.state_lbl.text() == 'NO SESSION' and tw.force_bar.force is None
+
+
+def test_the_force_bar_turns_amber_near_the_cap_and_says_at_cap(make):
+    bar = make('teleop')[0].teleop_win.force_bar
+    for force, want in ((5.0, 'normal'), (12.4, 'near'), (14.6, 'at'), (None, 'off')):
+        bar.set(force, 15.0, None)
+        assert bar.level() == want, force
+    bar.set(21.0, None, 25.0)                     # no cap: the force stop is the limit
+    assert bar.level() == 'near'
+    bar.set(21.0, None, None)                     # neither: the controller's 30 N
+    assert bar.level() == 'normal'
+
+
+@pytest.fixture
+def served_cameras(monkeypatch):
+    """Both side-bar cameras served by roscam's own MJPEG server, fed 30 Hz."""
+    import threading
+    import time
+    import numpy as np
+    mjpeg = pytest.importorskip('roscam.mjpeg')
+    hubs = {'wrist': mjpeg.FrameHub(max_hz=60), 'stationary': mjpeg.FrameHub(max_hz=60)}
+    server = mjpeg.MjpegServer(hubs, port=0).start()
+    stop = threading.Event()
+
+    def feed():
+        img = np.full((480, 640, 3), 90, np.uint8)
+        while not stop.is_set():
+            for h in hubs.values():
+                h.offer(img)
+            time.sleep(1 / 30)
+    threading.Thread(target=feed, daemon=True).start()
+    url = f'http://127.0.0.1:{server.port}'
+    monkeypatch.setattr(view.C, 'TELEOP_CAMERAS', (('wrist', 'W', f'{url}/wrist'),
+                                                   ('stationary', 'S', f'{url}/stationary')))
+    yield hubs
+    stop.set()
+    server.stop()
+
+
+def _until(cond, timeout_s=5.0):
+    import time
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        QCoreApplication.processEvents()
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_the_camera_side_bar_extends_the_window_and_shows_both_streams(make, served_cameras):
+    w, _b = make('teleop')
+    tw = w.teleop_win
+    width = tw.width()
+    assert tw.cams.isHidden() and not tw.readers
+    tw.cam_btn.click()
+    assert not tw.cams.isHidden() and tw.width() > width
+    assert _until(lambda: all(v.pixmap() is not None and not v.pixmap().isNull()
+                              for v in tw.cam_views.values()))
+    assert all(lbl.text().endswith('fps') for lbl in tw.cam_lbls.values())
+    tw.cam_btn.click()                            # folded away: back to its width, no reading
+    assert tw.cams.isHidden() and tw.width() == width and not tw.readers
+    assert _until(lambda: all(h.stats()['watchers'] == 0 for h in served_cameras.values()))
+
+
+def test_the_streams_are_read_only_while_the_window_is_shown(make, served_cameras):
+    w, _b = make('teleop')
+    tw = w.teleop_win
+    tw.cam_btn.click()
+    assert set(tw.readers) == {'wrist', 'stationary'}
+    tw.close()                                    # hidden, still extended
+    assert not tw.readers and tw.cam_btn.isChecked()
+    tw.open()
+    assert set(tw.readers) == {'wrist', 'stationary'}
+
+
+def test_a_camera_that_is_down_says_so(make, monkeypatch):
+    import socket
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    monkeypatch.setattr(view.C, 'TELEOP_CAMERAS',
+                        (('wrist', 'W', f'http://127.0.0.1:{port}/wrist'),))
+    w, _b = make('teleop')
+    tw = w.teleop_win
+    tw.cam_btn.click()
+    assert _until(lambda: tw.cam_lbls['wrist'].text() == 'no stream')
+    assert tw.cam_views['wrist'].text().startswith('no stream')
+    tw.cam_btn.click()

@@ -1401,6 +1401,7 @@ class MainWindow(QMainWindow):
                 'teleop_push_n': self.push_n.value(),
                 'teleop_stop_on': self.stop_cb.isChecked(),
                 'teleop_stop_n': self.stop_n.value(),
+                'teleop_cameras': self.teleop_win.cam_btn.isChecked(),
                 **({'gains': dict(g)} if (g := self.b.session_gains()) else {})}
 
     def _restore_settings(self):
@@ -1459,6 +1460,13 @@ class MainWindow(QMainWindow):
             elif on != self.stop_cb.isChecked():
                 self.stop_cb.setChecked(on)
                 changed.append('TELEOP force stop ' + ('on' if on else 'off'))
+        if 'teleop_cameras' in vals:
+            on = vals['teleop_cameras']
+            if not isinstance(on, bool):
+                skipped.append('teleop_cameras')
+            elif on != self.teleop_win.cam_btn.isChecked():
+                self.teleop_win.set_cameras(on)
+                changed.append('TELEOP cameras ' + ('shown' if on else 'hidden'))
         if 'teleop_enabled' in vals:
             on = vals['teleop_enabled']
             if not isinstance(on, bool):
@@ -1522,7 +1530,7 @@ class MainWindow(QMainWindow):
         for sp in (self.entry_mm, self.entry_deg, self.loss_ms, self.jump, self.grip_cube,
                    self.grip_force, self.pivot, self.push_n, self.stop_n):
             sp.valueChanged.connect(kick)
-        for box in (self.teleop_cb, self.stop_cb):
+        for box in (self.teleop_cb, self.stop_cb, self.teleop_win.cam_btn):
             box.toggled.connect(kick)
         for e in (self.floor_edit, self.box['x'][0], self.box['x'][1], self.box['y'][0],
                   self.box['y'][1], self.box['z']):

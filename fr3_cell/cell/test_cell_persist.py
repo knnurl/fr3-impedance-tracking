@@ -253,9 +253,24 @@ def test_teleop_settings_are_saved_when_changed_not_only_at_close(app, tmp_path)
     w = _window(Live(tmp_path / 'settings.yaml'))
     for change in (lambda: w.pivot.setValue(40), lambda: w.teleop_cb.setChecked(False),
                    lambda: w.push_n.setValue(20), lambda: w.stop_cb.setChecked(True),
-                   lambda: w.push_mode.setCurrentText('off')):
+                   lambda: w.push_mode.setCurrentText('off'),
+                   lambda: w.teleop_win.cam_btn.setChecked(True)):
         w._save_timer.stop()
         change()
         assert w._save_timer.isActive()
     w.may_close = True
     w.close()
+
+
+def test_the_teleop_camera_side_bar_survives_a_restart(app, tmp_path):
+    p = tmp_path / 'settings.yaml'
+    w = _window(Live(p))
+    assert not w.teleop_win.cam_btn.isChecked()          # folded away by default
+    w.teleop_win.cam_btn.setChecked(True)
+    w._save_settings()
+    w.may_close = True
+    w.close()
+    w2 = _window(Live(p))
+    assert w2.teleop_win.cam_btn.isChecked() and not w2.teleop_win.cams.isHidden()
+    w2.may_close = True
+    w2.close()

@@ -42,6 +42,10 @@ MAX_LEAD_MM = 60.0
 CONTACT_N = 20.0            # core.CONTACT_WRENCH[0], sent by PRE-FLIGHT
 REFLEX_N = 40.0             # core.COLLISION_WRENCH[0]
 TELEOP_PUSH_MODES = ['always', 'fine + A held', 'off']
+# The TELEOP window's camera side bar: (name, label, MJPEG base URL), the
+# streams the cell viewer reads (view_cameras in fr3_params.yaml), on loopback.
+TELEOP_CAMERAS = (('wrist', 'WRIST  ·  D405', 'http://127.0.0.1:8091/wrist'),
+                  ('stationary', 'CELL  ·  ZED 2i', 'http://127.0.0.1:8092/stationary'))
 TELEOP_PUSH_N_DEFAULT = 15.0
 TELEOP_PUSH_N_RANGE = (5.0, 30.0)
 TELEOP_STOP_N_DEFAULT = 25.0
